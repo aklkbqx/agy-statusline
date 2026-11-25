@@ -25,7 +25,7 @@
 
 </div>
 
-`agy-statusline` replaces shell/jq scripts with a single zero-dependency Go binary (`~3ms` cached execution) tailored for `agy`. It aligns flush across your full terminal width, matches `agy`'s color scheme automatically, tracks live Gemini & Claude/GPT quota burn rates, and turns [`agy-swap`](https://github.com/aklkbqx/agy-swap) into a live multi-account Fleet Deck underneath your prompt.
+`agy-statusline` replaces shell/jq scripts with a single zero-dependency Go binary (`~3ms` cached execution) tailored for `agy`. It aligns flush across your full terminal width, matches `agy`'s color scheme automatically, tracks live Gemini & Claude/GPT quota burn rates, and turns [`agy-swap`](https://agy-swap.aklkbqx.com/) ([repo](https://github.com/aklkbqx/agy-swap)) into a live multi-account Fleet Deck underneath your prompt.
 
 ## Why agy-statusline
 
@@ -106,6 +106,7 @@ When `~/.gemini/agy-swap/accounts.json` is present, Row 2 displays your non-acti
 
 - Switching `agy` to a Claude or GPT model automatically foregrounds the `3P` pool on Row 1 and re-evaluates Row 2 against `3P` cooldowns and quotas.
 - Set `AGY_STATUSLINE_SINGLE_LINE=1` to keep everything on 1 line at all terminal widths, or `AGY_CLI_HIDE_ACCOUNT_INFO=1` to hide all account names and fleet rows.
+- See the [agy-swap statusline and automation guide](https://agy-swap.aklkbqx.com/guides/statusline-automation/) for prompt integration and scripting examples.
 
 ## Themes
 
