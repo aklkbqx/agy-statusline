@@ -17,8 +17,9 @@
 }
 ```
 
-- Set `"stack_with_default": true` (default) to render `agy`'s native mode/model/retry row above the 2-row HUD.
+- Set `"stack_with_default": true` (default) to render `agy`'s native mode/model/retry row above the HUD.
 - Set `"stack_with_default": false` (or run `agy-statusline install --replace`) to replace `agy`'s built-in row entirely.
+- By default `agy-statusline install` wraps `command` in a fail-open shell guard (falling back to `PATH` and exiting `0` if the binary is absent) and maintains a compatibility symlink at `~/.gemini/antigravity-cli/bin/agy-statusline`. Pass `--raw-command` to write a bare binary path instead.
 
 ## Interactive TUI Studio & `config.json`
 
