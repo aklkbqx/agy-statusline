@@ -1,4 +1,4 @@
-VERSION ?= 0.1.1
+VERSION ?= 0.2.0
 BUILD_ID ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 GOCACHE ?= /tmp/agy-statusline-go-cache
 TARGET_DIR ?= $(HOME)/.local/bin
@@ -20,7 +20,7 @@ help:
 	@echo "  release-assets  Cross-compile archives and SHA256SUMS into dist/release/"
 
 build:
-	GOCACHE=$(GOCACHE) go build -trimpath -ldflags "$(LDFLAGS)" -o agy-statusline ./cmd/agy-statusline
+	CGO_ENABLED=0 GOCACHE=$(GOCACHE) go build -trimpath -ldflags "$(LDFLAGS)" -o agy-statusline ./cmd/agy-statusline
 
 install: build
 	@mkdir -p "$(TARGET_DIR)"

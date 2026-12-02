@@ -92,6 +92,7 @@ type SubagentInfo struct {
 type RenderOptions struct {
 	SingleLine bool
 	ThemeName  string
+	Config     *UserConfig
 }
 
 // FleetAccountView represents a non-active account managed by agy-swap.
@@ -199,6 +200,7 @@ type sessionStateEntry struct {
 	StartedAt   int64 `json:"started_at"`
 	LastSeen    int64 `json:"last_seen"`
 	LastTokens  int   `json:"last_tokens"`
+	DeltaBase   int   `json:"delta_base,omitempty"`
 	DeltaTokens int   `json:"delta_tokens"`
 	DeltaUntil  int64 `json:"delta_until"`
 }

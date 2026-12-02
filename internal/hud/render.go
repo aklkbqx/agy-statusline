@@ -3,12 +3,8 @@ package hud
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"io"
 	"math"
-	"os"
-	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -16,9 +12,37 @@ import (
 
 const maxStdinBytes = 256 * 1024
 
+func readBounded(r io.Reader, limit int) ([]byte, error) {
+	buf := make([]byte, 0, 4096)
+	for len(buf) < limit {
+		if len(buf) == cap(buf) {
+			nextCap := cap(buf) * 2
+			if nextCap > limit {
+				nextCap = limit
+			}
+			grown := make([]byte, len(buf), nextCap)
+			copy(grown, buf)
+			buf = grown
+		}
+		end := cap(buf)
+		if end > limit {
+			end = limit
+		}
+		n, err := r.Read(buf[len(buf):end])
+		buf = buf[:len(buf)+n]
+		if err != nil {
+			if err == io.EOF {
+				return buf, nil
+			}
+			return buf, err
+		}
+	}
+	return buf, nil
+}
+
 // RenderReader parses StatusLineData JSON from r and returns the formatted ANSI HUD.
 func RenderReader(r io.Reader, now time.Time, getenv func(string) string, opts ...RenderOptions) string {
-	raw, err := io.ReadAll(io.LimitReader(r, maxStdinBytes))
+	raw, err := readBounded(r, maxStdinBytes)
 	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
 		return ""
 	}
@@ -43,10 +67,30 @@ func Render(data *StatusLineData, now time.Time, getenv func(string) string, opt
 		opt = opts[0]
 	}
 
+	var cfg UserConfig
+	var checkLegacy bool
+	if opt.Config != nil {
+		cfg = opt.Config.Normalize()
+	} else {
+		var hasCfg bool
+		cfg, hasCfg = readUserConfigFile(getenv)
+		checkLegacy = !hasCfg
+	}
+	cfg = applyEnvConfigOverrides(cfg, opt.SingleLine, getenv)
+
 	family := ActiveFamily(data.Model)
 	stateDir := ResolveStateDir(getenv)
-	fleetCache := loadAndUpdateFleetCache(stateDir, data, now)
-	swapInfo := LoadAgySwapInfo(data, family, fleetCache, now, getenv)
+	hideAccount := cfg.HideAccount
+
+	var fleetCache map[string]fleetCacheEntry
+	if (strings.TrimSpace(data.Email) != "" && len(data.Quota) > 0) || !hideAccount {
+		fleetCache = loadAndUpdateFleetCache(stateDir, data, now)
+	}
+
+	var swapInfo AgySwapInfo
+	if !(hideAccount && len(data.Quota) > 0) {
+		swapInfo = loadAgySwapInfoWithStateDir(stateDir, data, family, fleetCache, now, getenv)
+	}
 
 	quota := data.Quota
 	if len(quota) == 0 && len(swapInfo.FallbackQuota) > 0 {
@@ -55,16 +99,22 @@ func Render(data *StatusLineData, now time.Time, getenv func(string) string, opt
 
 	usedTokens, ctxPct, ctxMax, cachePct := computeContextStats(data.ContextWindow, data.Exceeds200kTokens)
 	sess := loadAndUpdateSessionState(stateDir, data, usedTokens, now)
-	git := loadGitStatus(data, stateDir, now, getenv)
+	var git GitDetail
+	if !cfg.HideGit {
+		git = loadGitStatusWithProfile(data, stateDir, now, getenv, cfg.EffectiveGitRefresh())
+	}
 
-	return renderWithResolvedState(data, quota, swapInfo, git, usedTokens, ctxPct, ctxMax, cachePct, sess, family, now, getenv, opt)
+	return renderWithResolvedState(data, quota, swapInfo, git, usedTokens, ctxPct, ctxMax, cachePct, sess, family, now, getenv, opt, cfg, checkLegacy)
 }
 
-// RenderDemo produces a synthetic preview with zero disk state writes.
-func RenderDemo(width int, agentState string, themeName string, singleLine bool, now time.Time, getenv func(string) string) string {
-	if getenv == nil {
-		getenv = func(string) string { return "" }
-	}
+func applyEnvConfigOverrides(cfg UserConfig, forceSingleLine bool, getenv func(string) string) UserConfig {
+	cfg.HideAccount = envBoolOverride(getenv, "AGY_CLI_HIDE_ACCOUNT_INFO", cfg.HideAccount)
+	cfg.SingleLine = envBoolOverride(getenv, "AGY_STATUSLINE_SINGLE_LINE", forceSingleLine || cfg.SingleLine)
+	cfg.NoBlink = envBoolOverride(getenv, "AGY_STATUSLINE_NO_BLINK", cfg.NoBlink)
+	return cfg
+}
+
+func buildDemoFixture(width int, agentState string) (*StatusLineData, AgySwapInfo, GitDetail, SessionView) {
 	f := func(v float64) *float64 { return &v }
 	i := func(v int64) *int64 { return &v }
 
@@ -97,6 +147,7 @@ func RenderDemo(width int, agentState string, themeName string, singleLine bool,
 		TerminalWidth: width,
 		Subagents:     []SubagentInfo{{Name: "reviewer", Status: "running"}},
 		TaskCount:     1,
+		ArtifactCount: 2,
 		Cost:          &CostInfo{TotalUSD: 0.42},
 	}
 
@@ -114,17 +165,28 @@ func RenderDemo(width int, agentState string, themeName string, singleLine bool,
 	}
 
 	git := GitDetail{
-		Branch:   "main",
-		Staged:   1,
-		Modified: 2,
-		Ahead:    1,
-		Probed:   true,
+		Branch:    "main",
+		Staged:    1,
+		Modified:  2,
+		Untracked: 1,
+		Ahead:     1,
+		Probed:    true,
 	}
 	sess := SessionView{
 		ElapsedSec:        14 * 60,
 		ActiveDeltaTokens: 14_000,
 	}
+	return data, swapInfo, git, sess
+}
+
+// RenderDemo produces a synthetic preview with zero disk state writes.
+func RenderDemo(width int, agentState string, themeName string, singleLine bool, now time.Time, getenv func(string) string) string {
+	if getenv == nil {
+		getenv = func(string) string { return "" }
+	}
+	data, swapInfo, git, sess := buildDemoFixture(width, agentState)
 	usedTokens, ctxPct, ctxMax, cachePct := computeContextStats(data.ContextWindow, nil)
+	cfg := applyEnvConfigOverrides(UserConfig{}, singleLine, getenv)
 	return renderWithResolvedState(
 		data,
 		data.Quota,
@@ -139,6 +201,8 @@ func RenderDemo(width int, agentState string, themeName string, singleLine bool,
 		now,
 		getenv,
 		RenderOptions{SingleLine: singleLine, ThemeName: themeName},
+		cfg,
+		true,
 	)
 }
 
@@ -156,24 +220,54 @@ func renderWithResolvedState(
 	now time.Time,
 	getenv func(string) string,
 	opt RenderOptions,
+	cfg UserConfig,
+	checkLegacy bool,
 ) string {
 	noColor := getenv("NO_COLOR") != "" || strings.EqualFold(getenv("TERM"), "dumb")
-	noBlink := isTruthy(getenv("AGY_STATUSLINE_NO_BLINK"))
-	themeName := ResolveThemeName(opt.ThemeName, getenv)
-	th := newTheme(themeName, !noColor, noBlink)
+	var th theme
+	if noColor {
+		th = newThemeWithStyle("mono", false, cfg.NoBlink, cfg.EffectiveGaugeStyle(), cfg.EffectivePillStyle())
+	} else {
+		themeName := resolveThemeWithConfig(opt.ThemeName, cfg, checkLegacy, getenv)
+		th = newThemeWithStyle(themeName, true, cfg.NoBlink, cfg.EffectiveGaugeStyle(), cfg.EffectivePillStyle())
+	}
 
-	hideAccount := isTruthy(getenv("AGY_CLI_HIDE_ACCOUNT_INFO"))
-	singleLine := opt.SingleLine || isTruthy(getenv("AGY_STATUSLINE_SINGLE_LINE"))
 	cols := resolveWidth(data.TerminalWidth, getenv)
+	if cfg.NeedsModularLayout() {
+		primary5h, has5h := lookupBucket(quota, family, "5h")
+		primary7d, has7d := lookupBucket(quota, family, "weekly")
+		primaryMinPct, hasPrimaryMin := poolMinRemainingPct(primary5h, has5h, primary7d, has7d)
+		rc := renderContext{
+			data:        data,
+			quota:       quota,
+			swapInfo:    swapInfo,
+			git:         git,
+			usedTokens:  usedTokens,
+			ctxPct:      ctxPct,
+			ctxMax:      ctxMax,
+			cachePct:    cachePct,
+			sess:        sess,
+			family:      family,
+			now:         now,
+			getenv:      getenv,
+			cfg:         cfg,
+			bp:          ResolveLayoutBlueprint(cfg),
+			th:          th,
+			working:     isWorkingState(data.AgentState),
+			needsAction: data.ToolConfirmationPending || data.PendingInputCount > 0,
+			lowQuota:    hasPrimaryMin && primaryMinPct < cfg.EffectiveLowQuotaPct(),
+		}
+		return renderModularHUD(rc, cols)
+	}
 
-	showRow2 := !singleLine && cols >= 58 && !hideAccount && len(swapInfo.Fleet) > 0
+	showRow2 := !cfg.SingleLine && cols >= 58 && !cfg.HideAccount && !cfg.HideFleet && len(swapInfo.Fleet) > 0
 
-	row1 := renderRow1(data, quota, swapInfo, git, usedTokens, ctxPct, ctxMax, cachePct, sess, family, hideAccount, showRow2, cols, now, getenv, th)
+	row1 := renderRow1(data, quota, swapInfo, git, usedTokens, ctxPct, ctxMax, cachePct, sess, family, showRow2, cols, now, getenv, cfg, th)
 	if !showRow2 {
 		return row1
 	}
 
-	row2 := renderRow2(quota, swapInfo, family, cols, th)
+	row2 := renderRow2(quota, swapInfo, family, cols, cfg, th)
 	if row2 == "" {
 		return row1
 	}
@@ -237,25 +331,27 @@ func renderRow1(
 	cachePct float64,
 	sess SessionView,
 	family string,
-	hideAccount bool,
 	showRow2 bool,
 	cols int,
 	now time.Time,
 	getenv func(string) string,
+	cfg UserConfig,
 	th theme,
 ) string {
 	working := isWorkingState(data.AgentState)
 	needsAction := data.ToolConfirmationPending || data.PendingInputCount > 0
+	sep := separatorString(cfg.EffectiveSeparatorStyle())
+	sepW := DisplayWidth(sep)
 
 	startLevel := preferredRow1Level(cols)
 	for level := startLevel; level >= 0; level-- {
-		leftGroups := buildRow1LeftGroups(data, quota, swapInfo, usedTokens, ctxPct, ctxMax, cachePct, sess, family, hideAccount, showRow2, working, needsAction, level, now, th)
-		leftW, leftStr := renderGroups(leftGroups, th)
+		leftGroups := buildRow1LeftGroups(data, quota, swapInfo, usedTokens, ctxPct, ctxMax, cachePct, sess, family, showRow2, working, needsAction, level, now, cfg, th)
+		leftW := groupsWidth(leftGroups)
 		if leftW > cols && level > 0 {
 			continue
 		}
 
-		candidates := buildRow1RightCandidates(data, git, sess, level, getenv, th)
+		candidates := buildRow1RightCandidates(data, git, sess, level, getenv, cfg, th)
 		if level >= 2 && len(candidates) > 0 {
 			minRight := spansWidth(candidates[0].spans)
 			if leftW+2+minRight > cols {
@@ -263,24 +359,31 @@ func renderRow1(
 			}
 		}
 
+		var b strings.Builder
+		b.Grow(cols * 6)
 		if leftW > cols {
-			return hardTruncateANSI(leftStr, cols, th.enabled)
+			renderGroupsInto(&b, leftGroups, th)
+			return hardTruncateANSI(b.String(), cols, th.enabled)
 		}
 
-		rightW, rightStr := packRightCandidates(candidates, cols-leftW-2, th)
+		selected, rightW := selectRightCandidates(candidates, cols-leftW-2, sepW)
+		renderGroupsInto(&b, leftGroups, th)
 		if rightW > 0 {
 			gap := cols - leftW - rightW
 			if gap < 2 {
 				gap = 2
 			}
-			return leftStr + strings.Repeat(" ", gap) + rightStr
+			b.WriteString(spaces(gap))
+			writeRightCandidatesInto(&b, selected, sep, th)
 		}
-		return leftStr
+		return b.String()
 	}
 
-	leftGroups := buildRow1LeftGroups(data, quota, swapInfo, usedTokens, ctxPct, ctxMax, cachePct, sess, family, hideAccount, showRow2, working, needsAction, 0, now, th)
-	_, leftStr := renderGroups(leftGroups, th)
-	return hardTruncateANSI(leftStr, cols, th.enabled)
+	leftGroups := buildRow1LeftGroups(data, quota, swapInfo, usedTokens, ctxPct, ctxMax, cachePct, sess, family, showRow2, working, needsAction, 0, now, cfg, th)
+	var b strings.Builder
+	b.Grow(cols * 4)
+	renderGroupsInto(&b, leftGroups, th)
+	return hardTruncateANSI(b.String(), cols, th.enabled)
 }
 
 func preferredRow1Level(cols int) int {
@@ -308,51 +411,52 @@ func buildRow1LeftGroups(
 	ctxPct float64,
 	ctxMax int,
 	cachePct float64,
-	sess sessionStateOrView,
+	sess SessionView,
 	family string,
-	hideAccount bool,
 	showRow2 bool,
 	working bool,
 	needsAction bool,
 	level int,
 	now time.Time,
+	cfg UserConfig,
 	th theme,
 ) []group {
-	var groups []group
+	groups := make([]group, 0, 3)
 
 	primary5h, has5h := lookupBucket(quota, family, "5h")
 	primary7d, has7d := lookupBucket(quota, family, "weekly")
 	primaryMinPct, hasPrimaryMin := poolMinRemainingPct(primary5h, has5h, primary7d, has7d)
-	lowQuota := hasPrimaryMin && primaryMinPct < 25.0
+	lowQuota := hasPrimaryMin && primaryMinPct < cfg.EffectiveLowQuotaPct()
 
-	if acct := buildRow1IdentityGroup(data, swapInfo, lowQuota, hideAccount, showRow2, working, needsAction, level, th); len(acct) > 0 {
+	if acct := buildRow1IdentityGroup(data, swapInfo, lowQuota, showRow2, working, needsAction, level, cfg, th); len(acct) > 0 {
 		groups = append(groups, acct)
 	}
 
-	if qg := buildRow1QuotaGroup(quota, family, primary5h, has5h, primary7d, has7d, working, level, now, th); len(qg) > 0 {
+	if qg := buildRow1QuotaGroup(quota, family, primary5h, has5h, primary7d, has7d, working, level, now, cfg, th); len(qg) > 0 {
 		groups = append(groups, qg)
 	}
 
-	if cg := buildRow1ContextGroup(usedTokens, ctxPct, ctxMax, cachePct, sess.ActiveDeltaTokens, working, level, th); len(cg) > 0 {
-		groups = append(groups, cg)
+	if !cfg.HideContext {
+		if cg := buildRow1ContextGroup(usedTokens, ctxPct, ctxMax, cachePct, sess.ActiveDeltaTokens, working, level, cfg, th); len(cg) > 0 {
+			groups = append(groups, cg)
+		}
 	}
 
 	return groups
 }
 
-type sessionStateOrView = SessionView
-
 func buildRow1IdentityGroup(
 	data *StatusLineData,
 	swapInfo AgySwapInfo,
 	lowQuota bool,
-	hideAccount bool,
 	showRow2 bool,
 	working bool,
 	needsAction bool,
 	level int,
+	cfg UserConfig,
 	th theme,
 ) group {
+	hideAccount := cfg.HideAccount
 	if hideAccount && !working && !needsAction {
 		return nil
 	}
@@ -384,7 +488,7 @@ func buildRow1IdentityGroup(
 	}
 
 	if level == 1 {
-		var g group
+		g := make(group, 0, 3)
 		if needsAction {
 			g = append(g,
 				span{text: "◉", style: th.style(th.p.Amber, nil, true, true)},
@@ -407,62 +511,79 @@ func buildRow1IdentityGroup(
 		return g
 	}
 
-	var g group
-	var bg rgb
+	g := make(group, 0, 8)
+	var bgPtr *rgb
 	switch {
 	case needsAction:
-		bg = th.p.BgAlertPill
-		g = append(g,
-			span{text: " ", style: th.bgOnly(bg)},
-			span{text: "◉", style: th.style(th.p.Amber, &bg, true, true)},
-		)
-		if alias != "" {
-			g = append(g, span{text: " " + alias, style: th.style(th.p.Text, &bg, true, false)})
+		if th.pill != PillMinimal {
+			b := th.p.BgAlertPill
+			bgPtr = &b
 		}
-		g = append(g,
-			span{text: " · ", style: th.style(th.p.Muted, &bg, false, false)},
-			span{text: "CONFIRM", style: th.style(th.p.Amber, &bg, true, false)},
-			span{text: " ", style: th.bgOnly(bg)},
-		)
-	case working:
-		bg = th.p.BgWorkPill
-		g = append(g,
-			span{text: " ", style: th.bgOnly(bg)},
-			span{text: "◆", style: th.style(th.p.Cyan, &bg, true, true)},
-		)
+		if bgPtr != nil {
+			g = append(g, span{text: " ", style: th.bgOnly(*bgPtr)})
+		}
+		g = append(g, span{text: "◉", style: th.style(th.p.Amber, bgPtr, true, true)})
 		if alias != "" {
 			g = append(g,
-				span{text: " " + alias, style: th.style(th.p.Text, &bg, true, false)},
-				span{text: " · ", style: th.style(th.p.Dim, &bg, false, false)},
+				span{text: " " + alias, style: th.style(th.p.Text, bgPtr, true, false)},
+				span{text: " · ", style: th.style(th.p.Muted, bgPtr, false, false)},
 			)
 		} else {
-			g = append(g, span{text: " ", style: th.bgOnly(bg)})
+			g = append(g, span{text: " ", style: bgPadStyle(bgPtr, th)})
 		}
-		g = append(g,
-			span{text: formatWorkingLabel(data.AgentState), style: th.style(th.p.Cyan, &bg, true, false)},
-			span{text: " ", style: th.bgOnly(bg)},
-		)
+		g = append(g, span{text: "CONFIRM", style: th.style(th.p.Amber, bgPtr, true, false)})
+		if bgPtr != nil {
+			g = append(g, span{text: " ", style: th.bgOnly(*bgPtr)})
+		}
+	case working:
+		if th.pill != PillMinimal {
+			b := th.p.BgWorkPill
+			bgPtr = &b
+		}
+		if bgPtr != nil {
+			g = append(g, span{text: " ", style: th.bgOnly(*bgPtr)})
+		}
+		g = append(g, span{text: "◆", style: th.style(th.p.Cyan, bgPtr, true, true)})
+		if alias != "" {
+			g = append(g,
+				span{text: " " + alias, style: th.style(th.p.Text, bgPtr, true, false)},
+				span{text: " · ", style: th.style(th.p.Dim, bgPtr, false, false)},
+			)
+		} else {
+			g = append(g, span{text: " ", style: bgPadStyle(bgPtr, th)})
+		}
+		g = append(g, span{text: formatWorkingLabel(data.AgentState), style: th.style(th.p.Cyan, bgPtr, true, false)})
+		if bgPtr != nil {
+			g = append(g, span{text: " ", style: th.bgOnly(*bgPtr)})
+		}
 	default:
 		if alias == "" {
 			return nil
 		}
-		bg = th.p.BgActivePill
+		if th.pill != PillMinimal {
+			b := th.p.BgActivePill
+			bgPtr = &b
+		}
+		if bgPtr != nil {
+			g = append(g, span{text: " ", style: th.bgOnly(*bgPtr)})
+		}
 		g = append(g,
-			span{text: " ", style: th.bgOnly(bg)},
-			span{text: "⬢ ", style: th.style(th.p.Orange, &bg, false, false)},
-			span{text: alias, style: th.style(th.p.Text, &bg, true, false)},
+			span{text: "⬢ ", style: th.style(th.p.Orange, bgPtr, false, false)},
+			span{text: alias, style: th.style(th.p.Text, bgPtr, true, false)},
 		)
-		if level >= 4 && swapInfo.ActiveTier != "" {
+		if !cfg.HideTier && level >= 4 && swapInfo.ActiveTier != "" {
 			tcol := th.p.Cyan
 			if swapInfo.ActiveTier == "ULTRA" {
 				tcol = th.p.Purple
 			}
 			g = append(g,
-				span{text: " · ", style: th.style(th.p.Dim, &bg, false, false)},
-				span{text: swapInfo.ActiveTier, style: th.style(tcol, &bg, true, false)},
+				span{text: " · ", style: th.style(th.p.Dim, bgPtr, false, false)},
+				span{text: swapInfo.ActiveTier, style: th.style(tcol, bgPtr, true, false)},
 			)
 		}
-		g = append(g, span{text: " ", style: th.bgOnly(bg)})
+		if bgPtr != nil {
+			g = append(g, span{text: " ", style: th.bgOnly(*bgPtr)})
+		}
 	}
 
 	if showInlineSwap {
@@ -471,15 +592,22 @@ func buildRow1IdentityGroup(
 	return g
 }
 
+func bgPadStyle(bgPtr *rgb, th theme) string {
+	if bgPtr != nil {
+		return th.bgOnly(*bgPtr)
+	}
+	return ""
+}
+
 func inlineSwapSpan(readyReserves int, leadingSpace bool, th theme) group {
 	prefix := ""
 	if leadingSpace {
 		prefix = " "
 	}
 	if readyReserves > 0 {
-		return group{{text: fmt.Sprintf("%s⇄%d", prefix, readyReserves), style: th.style(th.p.Green, nil, true, true)}}
+		return group{{text: formatPrefixInt(prefix+"⇄", readyReserves), style: th.style(th.p.Green, nil, true, true)}}
 	}
-	return group{{text: fmt.Sprintf("%s!0", prefix), style: th.style(th.p.Red, nil, true, true)}}
+	return group{{text: prefix + "!0", style: th.style(th.p.Red, nil, true, true)}}
 }
 
 func buildRow1QuotaGroup(
@@ -492,8 +620,15 @@ func buildRow1QuotaGroup(
 	working bool,
 	level int,
 	now time.Time,
+	cfg UserConfig,
 	th theme,
 ) group {
+	if cfg.HideQuota5h {
+		has5h = false
+	}
+	if cfg.HideQuota7d {
+		has7d = false
+	}
 	if !has5h && !has7d {
 		return nil
 	}
@@ -507,7 +642,7 @@ func buildRow1QuotaGroup(
 		priLabel = "3P"
 	}
 
-	var g group
+	g := make(group, 0, 18)
 	if level == 0 {
 		if has5h {
 			pct5h := bucketRemainingPct(b5h)
@@ -516,19 +651,21 @@ func buildRow1QuotaGroup(
 			if pct5h <= 15.0 {
 				g = append(g, span{text: "●", style: th.style(th.p.Red, nil, true, true)})
 			}
-			g = append(g, span{text: fmt.Sprintf("%.0f%%", math.Round(pct5h)), style: th.fgBold(c)})
-			if pace {
+			g = append(g, span{text: pctString(pct5h), style: th.fgBold(c)})
+			if pace && !cfg.HidePaceWarn {
 				g = append(g, span{text: "▲", style: th.fg(th.p.Amber)})
 			}
-			if remSec, ok := bucketResetSeconds(b5h, now); ok && remSec > 0 && pct5h <= 60.0 {
-				g = append(g, span{text: "↻" + formatCompactSpan(remSec), style: th.fg(th.p.Dim)})
+			if !cfg.HideResetTime {
+				if remSec, ok := bucketResetSeconds(b5h, now); ok && remSec > 0 && pct5h <= 60.0 {
+					g = append(g, span{text: "↻" + formatCompactSpan(remSec), style: th.fg(th.p.Dim)})
+				}
 			}
 		} else {
 			pct7d := bucketRemainingPct(b7d)
 			c, _ := quotaColorRGB(pct7d, b7d, 604800, now, th)
 			g = append(g,
 				span{text: "7d ", style: th.fg(th.p.Muted)},
-				span{text: fmt.Sprintf("%.0f%%", math.Round(pct7d)), style: th.fgBold(c)},
+				span{text: pctString(pct7d), style: th.fgBold(c)},
 			)
 		}
 		return g
@@ -542,12 +679,14 @@ func buildRow1QuotaGroup(
 			if pct5h <= 15.0 {
 				g = append(g, span{text: "●", style: th.style(th.p.Red, nil, true, true)})
 			}
-			g = append(g, span{text: fmt.Sprintf("%.0f%%", math.Round(pct5h)), style: th.style(c, nil, pct5h <= 20, false)})
-			if pace {
+			g = append(g, span{text: pctString(pct5h), style: th.style(c, nil, pct5h <= 20, false)})
+			if pace && !cfg.HidePaceWarn {
 				g = append(g, span{text: "▲", style: th.fg(th.p.Amber)})
 			}
-			if remSec, ok := bucketResetSeconds(b5h, now); ok && remSec > 0 && pct5h < 99.5 {
-				g = append(g, span{text: " ↻" + formatCompactSpan(remSec), style: th.fg(th.p.Dim)})
+			if !cfg.HideResetTime {
+				if remSec, ok := bucketResetSeconds(b5h, now); ok && remSec > 0 && pct5h < 99.5 {
+					g = append(g, span{text: " ↻" + formatCompactSpan(remSec), style: th.fg(th.p.Dim)})
+				}
 			}
 		}
 		if has7d {
@@ -558,9 +697,9 @@ func buildRow1QuotaGroup(
 			c, pace := quotaColorRGB(pct7d, b7d, 604800, now, th)
 			g = append(g,
 				span{text: "7d ", style: th.fg(th.p.Dim)},
-				span{text: fmt.Sprintf("%.0f%%", math.Round(pct7d)), style: th.fg(c)},
+				span{text: pctString(pct7d), style: th.fg(c)},
 			)
-			if pace {
+			if pace && !cfg.HidePaceWarn {
 				g = append(g, span{text: "▲", style: th.fg(th.p.Amber)})
 			}
 		}
@@ -580,6 +719,14 @@ func buildRow1QuotaGroup(
 	default:
 		bar5Cells, bar7Cells, barSecCells = 4, 0, 0
 	}
+	scale := cfg.EffectiveBarScale()
+	bar5Cells = scaleBarCells(bar5Cells, scale)
+	if bar7Cells > 0 {
+		bar7Cells = scaleBarCells(bar7Cells, scale)
+	}
+	if barSecCells > 0 {
+		barSecCells = scaleBarCells(barSecCells, scale)
+	}
 
 	g = append(g, span{text: priLabel + " ", style: th.fg(th.p.Muted)})
 	firstAdded := false
@@ -592,12 +739,14 @@ func buildRow1QuotaGroup(
 		if pct5h <= 15.0 {
 			g = append(g, span{text: "●", style: th.style(th.p.Red, nil, true, true)})
 		}
-		g = append(g, span{text: fmt.Sprintf("%.0f%%", math.Round(pct5h)), style: th.style(c, nil, pct5h <= 20, false)})
-		if pace {
+		g = append(g, span{text: pctString(pct5h), style: th.style(c, nil, pct5h <= 20, false)})
+		if pace && !cfg.HidePaceWarn {
 			g = append(g, span{text: "▲", style: th.fg(th.p.Amber)})
 		}
-		if remSec, ok := bucketResetSeconds(b5h, now); ok && remSec > 0 && pct5h < 99.5 {
-			g = append(g, span{text: " ↻" + formatCompactSpan(remSec), style: th.fg(th.p.Dim)})
+		if !cfg.HideResetTime {
+			if remSec, ok := bucketResetSeconds(b5h, now); ok && remSec > 0 && pct5h < 99.5 {
+				g = append(g, span{text: " ↻" + formatCompactSpan(remSec), style: th.fg(th.p.Dim)})
+			}
 		}
 		firstAdded = true
 	}
@@ -613,16 +762,18 @@ func buildRow1QuotaGroup(
 			g = append(g, renderLaserBar(pct7d, bar7Cells, c, working, th)...)
 			g = append(g, span{text: " ", style: ""})
 		}
-		g = append(g, span{text: fmt.Sprintf("%.0f%%", math.Round(pct7d)), style: th.style(c, nil, pct7d <= 20, false)})
-		if pace {
+		g = append(g, span{text: pctString(pct7d), style: th.style(c, nil, pct7d <= 20, false)})
+		if pace && !cfg.HidePaceWarn {
 			g = append(g, span{text: "▲", style: th.fg(th.p.Amber)})
 		}
-		if remSec, ok := bucketResetSeconds(b7d, now); ok && remSec > 0 && pct7d <= 30.0 {
-			g = append(g, span{text: " ↻" + formatCompactSpan(remSec), style: th.fg(th.p.Dim)})
+		if !cfg.HideResetTime {
+			if remSec, ok := bucketResetSeconds(b7d, now); ok && remSec > 0 && pct7d <= 30.0 {
+				g = append(g, span{text: " ↻" + formatCompactSpan(remSec), style: th.fg(th.p.Dim)})
+			}
 		}
 	}
 
-	if level >= 3 {
+	if level >= 3 && !cfg.HideQuotaSecondary {
 		sec5h, hasSec5h := lookupBucket(quota, secFam, "5h")
 		sec7d, hasSec7d := lookupBucket(quota, secFam, "weekly")
 		if secMin, ok := poolMinRemainingPct(sec5h, hasSec5h, sec7d, hasSec7d); ok {
@@ -651,10 +802,27 @@ func buildRow1QuotaGroup(
 				g = append(g, renderLaserBar(secMin, barSecCells, barCol, false, th)...)
 				g = append(g, span{text: " ", style: ""})
 			}
-			g = append(g, span{text: fmt.Sprintf("%.0f%%", math.Round(secMin)), style: th.fg(secCol)})
+			g = append(g, span{text: pctString(secMin), style: th.fg(secCol)})
 		}
 	}
 	return g
+}
+
+func scaleBarCells(base int, scale BarScale) int {
+	switch scale {
+	case BarScaleCompact:
+		if base-2 < 2 {
+			return 2
+		}
+		return base - 2
+	case BarScaleWide:
+		if base+3 > 16 {
+			return 16
+		}
+		return base + 3
+	default:
+		return base
+	}
 }
 
 func computeContextStats(ctx *ContextInfo, exceeds200k *bool) (usedTokens int, pct float64, windowSize int, cachePct float64) {
@@ -692,17 +860,16 @@ func buildRow1ContextGroup(
 	activeDelta int,
 	working bool,
 	level int,
+	cfg UserConfig,
 	th theme,
 ) group {
 	c := ctxColorRGB(pct, th)
-	var g group
 
 	if level <= 1 {
-		g = append(g,
-			span{text: renderPie(pct), style: th.fg(c)},
-			span{text: fmt.Sprintf(" %.0f%%", math.Round(pct)), style: th.style(c, nil, pct >= 80, false)},
-		)
-		return g
+		return group{
+			{text: renderPie(pct), style: th.fg(c)},
+			{text: spacePctString(pct), style: th.style(c, nil, pct >= 80, false)},
+		}
 	}
 
 	cells := 4
@@ -714,26 +881,28 @@ func buildRow1ContextGroup(
 	case 3:
 		cells = 5
 	}
+	cells = scaleBarCells(cells, cfg.EffectiveBarScale())
 
+	g := make(group, 0, 10)
 	g = append(g, span{text: "CTX ", style: th.fg(th.p.Muted)})
 	g = append(g, renderLaserBar(pct, cells, c, working, th)...)
-	g = append(g, span{text: fmt.Sprintf(" %.0f%%", math.Round(pct)), style: th.style(c, nil, pct >= 80, false)})
+	g = append(g, span{text: spacePctString(pct), style: th.style(c, nil, pct >= 80, false)})
 
-	if level >= 3 && windowSize > 0 {
+	if level >= 3 && windowSize > 0 && !cfg.HideContextTokens {
 		g = append(g, span{
-			text:  fmt.Sprintf(" %s/%s", formatTokens(usedTokens), formatTokens(windowSize)),
+			text:  " " + formatTokens(usedTokens) + "/" + formatTokens(windowSize),
 			style: th.fg(th.p.Dim),
 		})
 	}
-	if level >= 4 && activeDelta >= 500 {
+	if level >= 4 && activeDelta >= 500 && !cfg.HideContextDelta {
 		g = append(g, span{
-			text:  fmt.Sprintf(" +%s", formatTokens(activeDelta)),
+			text:  " +" + formatTokens(activeDelta),
 			style: th.fg(th.p.Cyan),
 		})
 	}
-	if level >= 4 && cachePct >= 10.0 {
+	if level >= 4 && cachePct >= 10.0 && !cfg.HideCacheHit {
 		g = append(g, span{
-			text:  fmt.Sprintf(" ⌁%.0f%%", math.Round(cachePct)),
+			text:  " ⌁" + pctString(cachePct),
 			style: th.fg(th.p.Green),
 		})
 	}
@@ -752,15 +921,18 @@ func buildRow1RightCandidates(
 	sess SessionView,
 	level int,
 	getenv func(string) string,
+	cfg UserConfig,
 	th theme,
 ) []rightCandidate {
-	var out []rightCandidate
+	out := make([]rightCandidate, 0, 6)
 
-	if gg := buildGitRightGroup(git, level, th); len(gg) > 0 {
-		out = append(out, rightCandidate{priority: 1, order: 3, spans: gg})
+	if !cfg.HideGit {
+		if gg := buildGitRightGroup(git, level, cfg.HideGitDetails, th); len(gg) > 0 {
+			out = append(out, rightCandidate{priority: 1, order: 3, spans: gg})
+		}
 	}
 
-	if level >= 2 {
+	if level >= 2 && !cfg.HideWorkspace {
 		if ws := workspaceLabel(data, level, getenv); ws != "" {
 			out = append(out, rightCandidate{
 				priority: 2,
@@ -773,11 +945,13 @@ func buildRow1RightCandidates(
 		}
 	}
 
-	if act := buildActivityRightGroup(data, level, th); len(act) > 0 {
-		out = append(out, rightCandidate{priority: 3, order: 4, spans: act})
+	if !cfg.HideActivity {
+		if act := buildActivityRightGroup(data, level, th); len(act) > 0 {
+			out = append(out, rightCandidate{priority: 3, order: 4, spans: act})
+		}
 	}
 
-	if level >= 2 && data.Cost != nil && data.Cost.TotalUSD >= 0.005 {
+	if level >= 2 && !cfg.HideCost && data.Cost != nil && data.Cost.TotalUSD >= 0.005 {
 		out = append(out, rightCandidate{
 			priority: 4,
 			order:    5,
@@ -785,7 +959,7 @@ func buildRow1RightCandidates(
 		})
 	}
 
-	if level >= 3 && sess.ElapsedSec >= 60 {
+	if level >= 3 && !cfg.HideSessionTime && sess.ElapsedSec >= 60 {
 		out = append(out, rightCandidate{
 			priority: 5,
 			order:    6,
@@ -793,7 +967,7 @@ func buildRow1RightCandidates(
 		})
 	}
 
-	if level >= 4 && strings.TrimSpace(data.ConversationTitle) != "" {
+	if level >= 4 && !cfg.HideTitle && strings.TrimSpace(data.ConversationTitle) != "" {
 		maxT := 16
 		if level >= 5 {
 			maxT = 20
@@ -808,11 +982,11 @@ func buildRow1RightCandidates(
 	return out
 }
 
-func buildGitRightGroup(git GitDetail, level int, th theme) group {
+func buildGitRightGroup(git GitDetail, level int, hideDetails bool, th theme) group {
 	if git.Branch == "" {
 		return nil
 	}
-	var g group
+	g := make(group, 0, 10)
 	if level >= 2 && git.IsWorktree {
 		g = append(g, span{text: "⧉ ", style: th.fg(th.p.Muted)})
 	}
@@ -827,40 +1001,43 @@ func buildGitRightGroup(git GitDetail, level int, th theme) group {
 		span{text: "⎇ ", style: th.fg(th.p.Dim)},
 		span{text: clip(git.Branch, maxBranch), style: th.fg(th.p.Purple)},
 	)
+	if hideDetails {
+		return g
+	}
 
 	if level >= 4 {
 		if git.Conflicts > 0 {
-			g = append(g, span{text: fmt.Sprintf(" ✖%d", git.Conflicts), style: th.fgBold(th.p.Red)})
+			g = append(g, span{text: formatPrefixInt(" ✖", git.Conflicts), style: th.fgBold(th.p.Red)})
 		}
 		if git.Staged > 0 {
-			g = append(g, span{text: fmt.Sprintf(" +%d", git.Staged), style: th.fg(th.p.Green)})
+			g = append(g, span{text: formatPrefixInt(" +", git.Staged), style: th.fg(th.p.Green)})
 		}
 		if git.Modified > 0 {
-			g = append(g, span{text: fmt.Sprintf(" ~%d", git.Modified), style: th.fg(th.p.Amber)})
+			g = append(g, span{text: formatPrefixInt(" ~", git.Modified), style: th.fg(th.p.Amber)})
 		}
 		if level >= 5 && git.Untracked > 0 {
-			g = append(g, span{text: fmt.Sprintf(" ?%d", git.Untracked), style: th.fg(th.p.Dim)})
+			g = append(g, span{text: formatPrefixInt(" ?", git.Untracked), style: th.fg(th.p.Dim)})
 		}
 		if !git.Probed && git.Dirty && git.Conflicts+git.Staged+git.Modified+git.Untracked == 0 {
 			g = append(g, span{text: " ●", style: th.fg(th.p.Amber)})
 		}
 		if git.Ahead > 0 {
-			g = append(g, span{text: fmt.Sprintf(" ↑%d", git.Ahead), style: th.fg(th.p.Cyan)})
+			g = append(g, span{text: formatPrefixInt(" ↑", git.Ahead), style: th.fg(th.p.Cyan)})
 		}
 		if git.Behind > 0 {
-			g = append(g, span{text: fmt.Sprintf(" ↓%d", git.Behind), style: th.fg(th.p.Amber)})
+			g = append(g, span{text: formatPrefixInt(" ↓", git.Behind), style: th.fg(th.p.Amber)})
 		}
 	} else if level >= 2 {
 		if git.Conflicts > 0 {
-			g = append(g, span{text: fmt.Sprintf(" ✖%d", git.Conflicts), style: th.fgBold(th.p.Red)})
+			g = append(g, span{text: formatPrefixInt(" ✖", git.Conflicts), style: th.fgBold(th.p.Red)})
 		} else if git.Staged+git.Modified+git.Untracked > 0 || git.Dirty {
 			g = append(g, span{text: " ●", style: th.fg(th.p.Amber)})
 		}
 		if git.Ahead > 0 {
-			g = append(g, span{text: fmt.Sprintf(" ↑%d", git.Ahead), style: th.fg(th.p.Cyan)})
+			g = append(g, span{text: formatPrefixInt(" ↑", git.Ahead), style: th.fg(th.p.Cyan)})
 		}
 		if git.Behind > 0 {
-			g = append(g, span{text: fmt.Sprintf(" ↓%d", git.Behind), style: th.fg(th.p.Amber)})
+			g = append(g, span{text: formatPrefixInt(" ↓", git.Behind), style: th.fg(th.p.Amber)})
 		}
 	} else if level == 1 {
 		if git.Conflicts > 0 {
@@ -876,7 +1053,7 @@ func buildActivityRightGroup(data *StatusLineData, level int, th theme) group {
 	if level < 2 {
 		return nil
 	}
-	var g group
+	g := make(group, 0, 5)
 	addGap := func() {
 		if len(g) > 0 {
 			g = append(g, span{text: " ", style: ""})
@@ -886,34 +1063,54 @@ func buildActivityRightGroup(data *StatusLineData, level int, th theme) group {
 		addGap()
 		g = append(g,
 			span{text: "◈", style: th.style(th.p.Purple, nil, true, true)},
-			span{text: fmt.Sprintf("%d", activeSub), style: th.fg(th.p.Purple)},
+			span{text: strconv.Itoa(activeSub), style: th.fg(th.p.Purple)},
 		)
 	}
 	if data.TaskCount > 0 {
 		addGap()
-		g = append(g, span{text: fmt.Sprintf("◷%d", data.TaskCount), style: th.fg(th.p.Cyan)})
+		g = append(g, span{text: formatPrefixInt("◷", data.TaskCount), style: th.fg(th.p.Cyan)})
 	}
 	if level >= 4 && data.ArtifactCount > 0 {
 		addGap()
-		g = append(g, span{text: fmt.Sprintf("✦%d", data.ArtifactCount), style: th.fg(th.p.Amber)})
+		g = append(g, span{text: formatPrefixInt("✦", data.ArtifactCount), style: th.fg(th.p.Amber)})
 	}
 	return g
 }
 
-func packRightCandidates(candidates []rightCandidate, maxWidth int, th theme) (int, string) {
-	if maxWidth <= 0 || len(candidates) == 0 {
-		return 0, ""
+func separatorString(style SeparatorStyle) string {
+	switch style {
+	case SepPipe:
+		return " │ "
+	case SepSlash:
+		return " / "
+	case SepArrow:
+		return " › "
+	case SepSpace:
+		return "  "
+	default:
+		return " · "
 	}
-	byPri := append([]rightCandidate(nil), candidates...)
-	sort.Slice(byPri, func(i, j int) bool { return byPri[i].priority < byPri[j].priority })
+}
 
-	var selected []rightCandidate
+func selectRightCandidates(candidates []rightCandidate, maxWidth, sepWidth int) ([]rightCandidate, int) {
+	if maxWidth <= 0 || len(candidates) == 0 {
+		return nil, 0
+	}
+	selected := make([]rightCandidate, 0, len(candidates))
 	usedW := 0
-	for _, c := range byPri {
+	// candidates are emitted in ascending priority; insertion sort guard ensures deterministic priority order.
+	sorted := make([]rightCandidate, len(candidates))
+	copy(sorted, candidates)
+	for i := 1; i < len(sorted); i++ {
+		for j := i; j > 0 && sorted[j].priority < sorted[j-1].priority; j-- {
+			sorted[j], sorted[j-1] = sorted[j-1], sorted[j]
+		}
+	}
+	for _, c := range sorted {
 		cw := spansWidth(c.spans)
 		needed := cw
 		if len(selected) > 0 {
-			needed += 3
+			needed += sepWidth
 		}
 		if usedW+needed <= maxWidth {
 			selected = append(selected, c)
@@ -921,553 +1118,29 @@ func packRightCandidates(candidates []rightCandidate, maxWidth int, th theme) (i
 		}
 	}
 	if len(selected) == 0 {
-		return 0, ""
+		return nil, 0
 	}
-	sort.Slice(selected, func(i, j int) bool { return selected[i].order < selected[j].order })
+	for i := 1; i < len(selected); i++ {
+		for j := i; j > 0 && selected[j].order < selected[j-1].order; j-- {
+			selected[j], selected[j-1] = selected[j-1], selected[j]
+		}
+	}
+	return selected, usedW
+}
 
-	var b strings.Builder
-	totalW := 0
+func writeRightCandidatesInto(b *strings.Builder, selected []rightCandidate, sep string, th theme) {
+	dimStyle := th.fg(th.p.Dim)
+	rst := th.reset()
 	for i, c := range selected {
 		if i > 0 {
-			totalW += 3
-			if th.enabled {
-				b.WriteString(th.fg(th.p.Dim))
-				b.WriteString(" · ")
-				b.WriteString(th.reset())
+			if dimStyle != "" && th.enabled && strings.TrimSpace(sep) != "" {
+				b.WriteString(dimStyle)
+				b.WriteString(sep)
+				b.WriteString(rst)
 			} else {
-				b.WriteString(" · ")
+				b.WriteString(sep)
 			}
 		}
-		w, s := renderSpans(c.spans, th)
-		totalW += w
-		b.WriteString(s)
+		renderSpansInto(b, c.spans, th)
 	}
-	return totalW, b.String()
-}
-
-// ── Row 2: Multi-Account agy-swap Fleet Deck Builder ───────────────────────
-
-func renderRow2(
-	quota map[string]QuotaBucket,
-	swapInfo AgySwapInfo,
-	family string,
-	cols int,
-	th theme,
-) string {
-	if len(swapInfo.Fleet) == 0 {
-		return ""
-	}
-
-	primary5h, has5h := lookupBucket(quota, family, "5h")
-	primary7d, has7d := lookupBucket(quota, family, "weekly")
-	primaryMinPct, hasPrimaryMin := poolMinRemainingPct(primary5h, has5h, primary7d, has7d)
-	lowQuota := hasPrimaryMin && primaryMinPct < 25.0
-
-	var bestReady *FleetAccountView
-	for i := range swapInfo.Fleet {
-		if swapInfo.Fleet[i].Status == "ready" {
-			bestReady = &swapInfo.Fleet[i]
-			break
-		}
-	}
-
-	rightW, rightStr := renderFleetRightSummary(swapInfo.ReadyReserves, len(swapInfo.Fleet), bestReady, lowQuota, cols, th)
-	availLeft := cols
-	if rightW > 0 {
-		availLeft = cols - rightW - 2
-	}
-
-	for chipStyle := 3; chipStyle >= 0; chipStyle-- {
-		chips := make([]group, 0, len(swapInfo.Fleet))
-		totalW := 0
-		for i, fv := range swapInfo.Fleet {
-			isTopSwap := lowQuota && bestReady != nil && strings.EqualFold(fv.Email, bestReady.Email)
-			g := buildFleetChip(fv, family, chipStyle, isTopSwap, th)
-			gw := spansWidth(g)
-			if i > 0 {
-				totalW++
-			}
-			totalW += gw
-			chips = append(chips, g)
-		}
-		if totalW <= availLeft {
-			leftW, leftStr := joinChips(chips, th)
-			if rightW > 0 {
-				gap := cols - leftW - rightW
-				if gap < 2 {
-					gap = 2
-				}
-				return leftStr + strings.Repeat(" ", gap) + rightStr
-			}
-			return leftStr
-		}
-	}
-
-	var fitted []group
-	usedW := 0
-	for idx, fv := range swapInfo.Fleet {
-		isTopSwap := lowQuota && bestReady != nil && strings.EqualFold(fv.Email, bestReady.Email)
-		g := buildFleetChip(fv, family, 0, isTopSwap, th)
-		gw := spansWidth(g)
-		sep := 0
-		if len(fitted) > 0 {
-			sep = 1
-		}
-		rem := len(swapInfo.Fleet) - idx - 1
-		reserveMore := 0
-		if rem > 0 {
-			reserveMore = 8
-		}
-		if usedW+sep+gw+reserveMore <= availLeft {
-			fitted = append(fitted, g)
-			usedW += sep + gw
-		} else {
-			leftCount := len(swapInfo.Fleet) - idx
-			if leftCount > 0 && usedW+1+7 <= availLeft {
-				fitted = append(fitted, group{{text: fmt.Sprintf("+%d more", leftCount), style: th.fg(th.p.Dim)}})
-			}
-			break
-		}
-	}
-	if len(fitted) == 0 {
-		return rightStr
-	}
-	leftW, leftStr := joinChips(fitted, th)
-	if rightW > 0 {
-		gap := cols - leftW - rightW
-		if gap < 2 {
-			gap = 2
-		}
-		return leftStr + strings.Repeat(" ", gap) + rightStr
-	}
-	return leftStr
-}
-
-func renderFleetRightSummary(readyCount, totalCount int, bestReady *FleetAccountView, lowQuota bool, cols int, th theme) (int, string) {
-	if cols < 88 {
-		return 0, ""
-	}
-	var g group
-	if lowQuota && bestReady != nil {
-		if cols >= 112 {
-			bg := th.p.BgSwapPill
-			name := shortAlias(bestReady.Alias, 12)
-			g = group{
-				{text: " ", style: th.bgOnly(bg)},
-				{text: "⇄", style: th.style(th.p.Green, &bg, true, true)},
-				{text: " SWAP READY ", style: th.style(th.p.Green, &bg, true, false)},
-				{text: "▸ ", style: th.style(th.p.Dim, &bg, false, false)},
-				{text: name, style: th.style(th.p.Text, &bg, true, false)},
-				{text: fmt.Sprintf(" (%d/%d)", readyCount, totalCount), style: th.style(th.p.Muted, &bg, false, false)},
-				{text: " ", style: th.bgOnly(bg)},
-			}
-		} else {
-			name := shortAlias(bestReady.Alias, 10)
-			g = group{
-				{text: "⇄", style: th.style(th.p.Green, nil, true, true)},
-				{text: " next ", style: th.fg(th.p.Green)},
-				{text: "▸ ", style: th.fg(th.p.Dim)},
-				{text: name, style: th.fg(th.p.Text)},
-				{text: fmt.Sprintf(" (%d/%d)", readyCount, totalCount), style: th.fg(th.p.Muted)},
-			}
-		}
-	} else {
-		if cols >= 112 {
-			g = group{
-				{text: fmt.Sprintf("FLEET %d/%d", readyCount, totalCount), style: th.fg(th.p.Muted)},
-				{text: " READY", style: th.fg(th.p.Green)},
-			}
-			if bestReady != nil {
-				g = append(g,
-					span{text: " · ", style: th.fg(th.p.Dim)},
-					span{text: "next ", style: th.fg(th.p.Dim)},
-					span{text: "▸ ", style: th.fg(th.p.Dim)},
-					span{text: shortAlias(bestReady.Alias, 12), style: th.fg(th.p.Text)},
-				)
-			}
-		} else {
-			g = group{
-				{text: fmt.Sprintf("FLEET %d/%d READY", readyCount, totalCount), style: th.fg(th.p.Muted)},
-			}
-		}
-	}
-	return renderSpans(g, th)
-}
-
-func buildFleetChip(fv FleetAccountView, family string, chipStyle int, isTopSwap bool, th theme) group {
-	_, secLabel := secondaryFamily(family)
-
-	var bg *rgb
-	if chipStyle >= 2 {
-		if isTopSwap {
-			b := th.p.BgSwapPill
-			bg = &b
-		} else {
-			b := th.p.BgChipPill
-			bg = &b
-		}
-	}
-
-	styleFn := func(c rgb, bold, blink bool) string {
-		return th.style(c, bg, bold, blink)
-	}
-	padStyle := func() string {
-		if bg == nil {
-			return ""
-		}
-		return th.bgOnly(*bg)
-	}
-
-	var maxAlias int
-	switch chipStyle {
-	case 3:
-		maxAlias = 14
-	case 2:
-		maxAlias = 12
-	case 1:
-		maxAlias = 11
-	default:
-		maxAlias = 8
-	}
-	name := shortAlias(fv.Alias, maxAlias)
-
-	var g group
-	if bg != nil {
-		g = append(g, span{text: " ", style: padStyle()})
-	}
-
-	switch fv.Status {
-	case "ready":
-		if isTopSwap {
-			g = append(g, span{text: "⇄", style: styleFn(th.p.Green, true, true)})
-		} else {
-			g = append(g, span{text: "●", style: styleFn(th.p.Green, false, false)})
-		}
-		if chipStyle >= 1 {
-			g = append(g, span{text: " ", style: padStyle()})
-		}
-		g = append(g, span{text: name, style: styleFn(th.p.Text, isTopSwap, false)})
-		if chipStyle >= 3 && fv.Tier != "" {
-			tc := th.p.Cyan
-			if fv.Tier == "ULTRA" {
-				tc = th.p.Purple
-			}
-			g = append(g, span{text: " " + fv.Tier, style: styleFn(tc, false, false)})
-		}
-		pctCol := th.p.Green
-		if fv.PrimaryPct <= 25 {
-			pctCol = th.p.Amber
-		}
-		if chipStyle >= 2 {
-			g = append(g, span{text: " ", style: padStyle()})
-			g = append(g, renderLaserBarOnBg(fv.PrimaryPct, 3, pctCol, bg, false, th)...)
-		}
-		if fv.Stale {
-			g = append(g,
-				span{text: " ~", style: styleFn(th.p.Dim, false, false)},
-				span{text: fmt.Sprintf("%.0f%%", math.Round(fv.PrimaryPct)), style: styleFn(pctCol, isTopSwap, false)},
-			)
-		} else {
-			g = append(g, span{text: fmt.Sprintf(" %.0f%%", math.Round(fv.PrimaryPct)), style: styleFn(pctCol, isTopSwap, false)})
-		}
-
-	case "partial":
-		g = append(g, span{text: "◐", style: styleFn(th.p.Amber, false, false)})
-		if chipStyle >= 1 {
-			g = append(g, span{text: " ", style: padStyle()})
-		}
-		g = append(g, span{text: name, style: styleFn(th.p.Muted, false, false)})
-		if chipStyle >= 3 && fv.Tier != "" {
-			tc := th.p.Cyan
-			if fv.Tier == "ULTRA" {
-				tc = th.p.Purple
-			}
-			g = append(g, span{text: " " + fv.Tier, style: styleFn(tc, false, false)})
-		}
-		if fv.WaitSeconds > 0 {
-			if fv.LowQuotaBlocked && fv.PrimaryPct > 0 {
-				g = append(g,
-					span{text: fmt.Sprintf(" %.0f%%", math.Round(fv.PrimaryPct)), style: styleFn(th.p.Red, false, false)},
-					span{text: " ◷" + formatCompactSpan(fv.WaitSeconds), style: styleFn(th.p.Amber, false, false)},
-				)
-			} else {
-				g = append(g, span{text: " ◷" + formatCompactSpan(fv.WaitSeconds), style: styleFn(th.p.Amber, false, false)})
-			}
-		} else {
-			g = append(g, span{text: fmt.Sprintf(" %.0f%%", math.Round(fv.PrimaryPct)), style: styleFn(th.p.Amber, false, false)})
-		}
-		if chipStyle >= 2 && fv.HasSecondary {
-			g = append(g,
-				span{text: " · ", style: styleFn(th.p.Dim, false, false)},
-				span{text: fmt.Sprintf("%s %.0f%%", secLabel, math.Round(fv.SecondaryPct)), style: styleFn(th.p.Green, false, false)},
-			)
-		}
-
-	case "cooldown":
-		g = append(g, span{text: "◌", style: styleFn(th.p.Dim, false, false)})
-		if chipStyle >= 1 {
-			g = append(g, span{text: " ", style: padStyle()})
-		}
-		g = append(g, span{text: name, style: styleFn(th.p.Muted, false, false)})
-		if fv.WaitSeconds > 0 {
-			if fv.LowQuotaBlocked && fv.PrimaryPct > 0 {
-				g = append(g,
-					span{text: fmt.Sprintf(" %.0f%%", math.Round(fv.PrimaryPct)), style: styleFn(th.p.Red, false, false)},
-					span{text: " ◷" + formatCompactSpan(fv.WaitSeconds), style: styleFn(th.p.Amber, false, false)},
-				)
-			} else {
-				g = append(g, span{text: " ◷" + formatCompactSpan(fv.WaitSeconds), style: styleFn(th.p.Amber, false, false)})
-			}
-		} else {
-			g = append(g, span{text: fmt.Sprintf(" %.0f%%", math.Round(fv.PrimaryPct)), style: styleFn(th.p.Red, false, false)})
-		}
-
-	default:
-		g = append(g, span{text: "◌", style: styleFn(th.p.Dim, false, false)})
-		if chipStyle >= 1 {
-			g = append(g, span{text: " ", style: padStyle()})
-		}
-		g = append(g,
-			span{text: name, style: styleFn(th.p.Dim, false, false)},
-			span{text: " ✕", style: styleFn(th.p.Red, false, false)},
-		)
-	}
-
-	if bg != nil {
-		g = append(g, span{text: " ", style: padStyle()})
-	}
-	return g
-}
-
-func joinChips(chips []group, th theme) (int, string) {
-	var b strings.Builder
-	totalW := 0
-	for i, g := range chips {
-		if i > 0 {
-			b.WriteByte(' ')
-			totalW++
-		}
-		w, s := renderSpans(g, th)
-		totalW += w
-		b.WriteString(s)
-	}
-	return totalW, b.String()
-}
-
-// ── Bucket / Color / Workspace Helpers ─────────────────────────────────────
-
-func lookupBucket(quota map[string]QuotaBucket, family, window string) (QuotaBucket, bool) {
-	if len(quota) == 0 {
-		return QuotaBucket{}, false
-	}
-	candidates := []string{
-		family + "-" + window,
-		family + "_" + window,
-	}
-	if family == "3p" {
-		candidates = append(candidates, "third_party-"+window, "third_party_"+window, "claude-"+window)
-	}
-	for _, key := range candidates {
-		if b, ok := quota[key]; ok {
-			if b.Disabled || b.RemainingFraction == nil {
-				return QuotaBucket{}, false
-			}
-			return b, true
-		}
-	}
-	for k, b := range quota {
-		lk := strings.ToLower(k)
-		if (strings.Contains(lk, family) || (family == "3p" && strings.Contains(lk, "claude"))) &&
-			(strings.Contains(lk, window) || (window == "weekly" && strings.Contains(lk, "7d"))) {
-			if b.Disabled || b.RemainingFraction == nil {
-				return QuotaBucket{}, false
-			}
-			return b, true
-		}
-	}
-	return QuotaBucket{}, false
-}
-
-func poolMinRemainingPct(b5h QuotaBucket, has5h bool, b7d QuotaBucket, has7d bool) (float64, bool) {
-	if !has5h && !has7d {
-		return 0, false
-	}
-	if has5h && !has7d {
-		return bucketRemainingPct(b5h), true
-	}
-	if !has5h && has7d {
-		return bucketRemainingPct(b7d), true
-	}
-	p5 := bucketRemainingPct(b5h)
-	p7 := bucketRemainingPct(b7d)
-	if p5 <= p7 {
-		return p5, true
-	}
-	return p7, true
-}
-
-func bucketRemainingPct(b QuotaBucket) float64 {
-	if b.RemainingFraction == nil {
-		return 0
-	}
-	return clamp(*b.RemainingFraction*100.0, 0, 100)
-}
-
-func bucketResetSeconds(b QuotaBucket, now time.Time) (int64, bool) {
-	if b.ResetTime != nil && strings.TrimSpace(*b.ResetTime) != "" {
-		if ts, ok := parseTimestamp(*b.ResetTime); ok {
-			sec := int64(ts.Sub(now).Seconds())
-			if sec < 0 {
-				sec = 0
-			}
-			return sec, true
-		}
-	}
-	if b.ResetInSeconds != nil {
-		return *b.ResetInSeconds, true
-	}
-	return 0, false
-}
-
-func quotaColorRGB(remPct float64, b QuotaBucket, windowSec int64, now time.Time, th theme) (rgb, bool) {
-	paceWarn := false
-	if remSec, ok := bucketResetSeconds(b, now); ok && windowSec > 0 && remSec > 0 && remSec <= windowSec {
-		elapsedPct := (1.0 - float64(remSec)/float64(windowSec)) * 100.0
-		usedPct := 100.0 - remPct
-		if usedPct-elapsedPct >= 15.0 {
-			paceWarn = true
-		}
-	}
-	if remPct <= 20.0 {
-		return th.p.Red, paceWarn
-	}
-	if remPct <= 45.0 {
-		return th.p.Amber, paceWarn
-	}
-	if paceWarn {
-		return th.p.Amber, true
-	}
-	return th.p.Green, false
-}
-
-func ctxColorRGB(pct float64, th theme) rgb {
-	if pct >= 80.0 {
-		return th.p.Red
-	}
-	if pct >= 55.0 {
-		return th.p.Amber
-	}
-	return th.p.Blue
-}
-
-func renderPie(pct float64) string {
-	switch {
-	case pct >= 88:
-		return "●"
-	case pct >= 63:
-		return "◕"
-	case pct >= 38:
-		return "◑"
-	case pct >= 13:
-		return "◔"
-	default:
-		return "○"
-	}
-}
-
-func workspaceLabel(data *StatusLineData, level int, getenv func(string) string) string {
-	curDir := ""
-	projDir := ""
-	if data.Workspace != nil {
-		curDir = strings.TrimSpace(data.Workspace.CurrentDir)
-		projDir = strings.TrimSpace(data.Workspace.ProjectDir)
-	}
-	if curDir == "" {
-		curDir = strings.TrimSpace(data.CWD)
-	}
-	if curDir == "" && projDir == "" {
-		return ""
-	}
-	home := ""
-	if getenv != nil {
-		home = strings.TrimSpace(getenv("HOME"))
-	}
-	if home == "" {
-		home, _ = os.UserHomeDir()
-	}
-	if home != "" && curDir != "" && filepath.Clean(curDir) == filepath.Clean(home) {
-		return "~"
-	}
-
-	baseProj := filepath.Base(filepath.Clean(firstNonEmpty(projDir, curDir)))
-	if baseProj == "." || baseProj == "/" {
-		baseProj = ""
-	}
-	if level >= 4 && projDir != "" && curDir != "" && filepath.Clean(curDir) != filepath.Clean(projDir) {
-		if rel, err := filepath.Rel(filepath.Clean(projDir), filepath.Clean(curDir)); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
-			candidate := baseProj + "/" + filepath.ToSlash(rel)
-			if DisplayWidth(candidate) <= 24 {
-				return candidate
-			}
-		}
-		return clip(baseProj, 24)
-	}
-	maxLen := 18
-	if level >= 4 {
-		maxLen = 24
-	}
-	return clip(baseProj, maxLen)
-}
-
-func countActiveSubagents(subs []SubagentInfo) int {
-	n := 0
-	for _, s := range subs {
-		st := strings.ToLower(strings.TrimSpace(s.Status))
-		switch st {
-		case "done", "completed", "killed", "cancelled", "canceled", "failed", "error":
-			continue
-		default:
-			n++
-		}
-	}
-	return n
-}
-
-func spansWidth(g group) int {
-	w := 0
-	for _, sp := range g {
-		w += DisplayWidth(sp.text)
-	}
-	return w
-}
-
-func renderSpans(g group, th theme) (int, string) {
-	var b strings.Builder
-	plainW := 0
-	for _, sp := range g {
-		plainW += DisplayWidth(sp.text)
-		if sp.style != "" && th.enabled {
-			b.WriteString(sp.style)
-			b.WriteString(sp.text)
-			b.WriteString(th.reset())
-		} else {
-			b.WriteString(sp.text)
-		}
-	}
-	return plainW, b.String()
-}
-
-func renderGroups(groups []group, th theme) (int, string) {
-	var b strings.Builder
-	plainWidth := 0
-	for i, g := range groups {
-		if i > 0 {
-			b.WriteString("  ")
-			plainWidth += 2
-		}
-		w, s := renderSpans(g, th)
-		plainWidth += w
-		b.WriteString(s)
-	}
-	return plainWidth, b.String()
 }

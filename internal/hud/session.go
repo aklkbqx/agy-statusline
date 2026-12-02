@@ -18,8 +18,8 @@ const (
 	maxFleetCache            = 16
 	maxSessionHist           = 32
 	deltaShowSec             = 8
-	fleetWriteHeartbeatSec   = 30
-	sessionWriteHeartbeatSec = 30
+	fleetWriteHeartbeatSec   = 120
+	sessionWriteHeartbeatSec = 120
 	staleTempAge             = 60 * time.Second
 )
 
@@ -87,33 +87,44 @@ func CountOrphanedTemps(stateDir string) int {
 	return total
 }
 
-func writeJSONAtomic(dir, path string, value any) {
+func writeBytesAtomic(dir, path string, payload []byte, sweep bool) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return
-	}
-	payload, err := json.Marshal(value)
-	if err != nil {
-		return
+		return err
 	}
 	tmpName := filepath.Join(dir, fmt.Sprintf("%s.tmp.%d.%d", filepath.Base(path), os.Getpid(), tempFileSeq.Add(1)))
 	tmp, err := os.OpenFile(tmpName, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
-		return
+		return err
 	}
 	if _, err := tmp.Write(payload); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
-		return
+		return err
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpName)
-		return
+		return err
 	}
 	if err := os.Rename(tmpName, path); err != nil {
 		_ = os.Remove(tmpName)
+		return err
+	}
+	if sweep {
+		sweepStaleTemps(dir, time.Now(), staleTempAge)
+	}
+	return nil
+}
+
+func writeJSONAtomic(dir, path string, value any) {
+	writeJSONAtomicSweep(dir, path, value, false)
+}
+
+func writeJSONAtomicSweep(dir, path string, value any, sweep bool) {
+	payload, err := json.Marshal(value)
+	if err != nil {
 		return
 	}
-	sweepStaleTemps(dir, time.Now(), staleTempAge)
+	_ = writeBytesAtomic(dir, path, payload, sweep)
 }
 
 func loadAndUpdateFleetCache(stateDir string, data *StatusLineData, now time.Time) map[string]fleetCacheEntry {
@@ -130,6 +141,11 @@ func loadAndUpdateFleetCache(stateDir string, data *StatusLineData, now time.Tim
 	if tier == "" && exists {
 		tier = prev.Tier
 	}
+
+	if !fleetNeedsUpdate(prev, exists, tier, data.Quota, now) {
+		return cache
+	}
+
 	cloned := make(map[string]QuotaBucket, len(data.Quota))
 	for k, b := range data.Quota {
 		if (b.ResetTime == nil || strings.TrimSpace(*b.ResetTime) == "") && b.ResetInSeconds != nil && *b.ResetInSeconds > 0 {
@@ -149,22 +165,18 @@ func loadAndUpdateFleetCache(stateDir string, data *StatusLineData, now time.Tim
 		Quota:      cloned,
 	}
 
-	if !fleetEntryNeedsWrite(prev, exists, next) {
-		cache[email] = next
-		return cache
-	}
-
+	sweep := !exists || now.Unix()%60 == 0
 	lockPath := filepath.Join(stateDir, "fleet.lock")
 	locked := withFileLock(lockPath, func() {
 		merged := readFleetCache(cachePath)
-		if mergedTier := next.Tier; mergedTier == "" {
+		if next.Tier == "" {
 			if existing, ok := merged[email]; ok {
 				next.Tier = existing.Tier
 			}
 		}
 		merged[email] = next
 		trimFleetCache(merged, maxFleetCache)
-		writeJSONAtomic(stateDir, cachePath, merged)
+		writeJSONAtomicSweep(stateDir, cachePath, merged, sweep)
 		cache = merged
 	})
 	if !locked {
@@ -181,26 +193,26 @@ func readFleetCache(cachePath string) map[string]fleetCacheEntry {
 	return cache
 }
 
-func fleetEntryNeedsWrite(prev fleetCacheEntry, exists bool, next fleetCacheEntry) bool {
+func fleetNeedsUpdate(prev fleetCacheEntry, exists bool, tier string, quota map[string]QuotaBucket, now time.Time) bool {
 	if !exists {
 		return true
 	}
-	if prev.Tier != next.Tier {
+	if prev.Tier != tier {
 		return true
 	}
-	age := next.UpdatedAt - prev.UpdatedAt
+	age := now.Unix() - prev.UpdatedAt
 	if age < 0 || age >= fleetWriteHeartbeatSec {
 		return true
 	}
-	return quotaMapsDiffer(prev.Quota, next.Quota)
+	return quotaMapsDifferNow(prev.Quota, quota, now)
 }
 
-func quotaMapsDiffer(a, b map[string]QuotaBucket) bool {
-	if len(a) != len(b) {
+func quotaMapsDifferNow(prev, cur map[string]QuotaBucket, now time.Time) bool {
+	if len(prev) != len(cur) {
 		return true
 	}
-	for k, va := range a {
-		vb, ok := b[k]
+	for k, va := range prev {
+		vb, ok := cur[k]
 		if !ok {
 			return true
 		}
@@ -213,44 +225,60 @@ func quotaMapsDiffer(a, b map[string]QuotaBucket) bool {
 		if va.RemainingFraction != nil && math.Abs(*va.RemainingFraction-*vb.RemainingFraction) > 1e-4 {
 			return true
 		}
-		if resetTimesDiffer(va, vb) {
+		if bucketResetDiffers(va, vb, now) {
 			return true
 		}
 	}
 	return false
 }
 
-func resetTimesDiffer(a, b QuotaBucket) bool {
-	aStr, bStr := "", ""
-	if a.ResetTime != nil {
-		aStr = strings.TrimSpace(*a.ResetTime)
+func bucketResetDiffers(prevB, nextB QuotaBucket, now time.Time) bool {
+	prevStr := ""
+	if prevB.ResetTime != nil {
+		prevStr = strings.TrimSpace(*prevB.ResetTime)
 	}
-	if b.ResetTime != nil {
-		bStr = strings.TrimSpace(*b.ResetTime)
+	nextStr := ""
+	if nextB.ResetTime != nil {
+		nextStr = strings.TrimSpace(*nextB.ResetTime)
 	}
-	if aStr == bStr {
-		if aStr != "" {
+	if prevStr != "" && nextStr != "" {
+		if prevStr == nextStr {
 			return false
 		}
-		if (a.ResetInSeconds == nil) != (b.ResetInSeconds == nil) {
+		ta, oka := parseTimestamp(prevStr)
+		tb, okb := parseTimestamp(nextStr)
+		if !oka || !okb {
 			return true
 		}
-		if a.ResetInSeconds != nil && *a.ResetInSeconds != *b.ResetInSeconds {
+		diff := ta.Sub(tb)
+		if diff < 0 {
+			diff = -diff
+		}
+		return diff > 5*time.Second
+	}
+	if prevStr != "" && nextStr == "" && nextB.ResetInSeconds != nil && *nextB.ResetInSeconds > 0 {
+		ta, oka := parseTimestamp(prevStr)
+		if !oka {
+			return true
+		}
+		tb := now.Add(time.Duration(*nextB.ResetInSeconds) * time.Second)
+		diff := ta.Sub(tb)
+		if diff < 0 {
+			diff = -diff
+		}
+		// Ignore <=5s jitter from ResetInSeconds rounding across consecutive polls.
+		return diff > 5*time.Second
+	}
+	if prevStr == "" && nextStr == "" {
+		if (prevB.ResetInSeconds == nil) != (nextB.ResetInSeconds == nil) {
+			return true
+		}
+		if prevB.ResetInSeconds != nil && *prevB.ResetInSeconds != *nextB.ResetInSeconds {
 			return true
 		}
 		return false
 	}
-	ta, oka := parseTimestamp(aStr)
-	tb, okb := parseTimestamp(bStr)
-	if !oka || !okb {
-		return true
-	}
-	diff := ta.Sub(tb)
-	if diff < 0 {
-		diff = -diff
-	}
-	// Ignore <=5s jitter from ResetInSeconds rounding across consecutive polls.
-	return diff > 5*time.Second
+	return true
 }
 
 func trimFleetCache(cache map[string]fleetCacheEntry, maxEntries int) {
@@ -300,24 +328,27 @@ func loadAndUpdateSessionState(stateDir string, data *StatusLineData, usedTokens
 	dirty := !exists
 	if entry.StartedAt <= 0 {
 		entry.StartedAt = nowSec
-		dirty = true
-	}
-	if usedTokens > 0 && entry.LastTokens > 0 && usedTokens-entry.LastTokens >= 500 {
-		entry.DeltaTokens = usedTokens - entry.LastTokens
-		entry.DeltaUntil = nowSec + deltaShowSec
-		dirty = true
-	}
-	if usedTokens > 0 && usedTokens != entry.LastTokens {
+		entry.LastSeen = nowSec
 		entry.LastTokens = usedTokens
+		entry.DeltaBase = usedTokens
 		dirty = true
 	}
+
+	if applySessionTokenDelta(&entry, usedTokens, nowSec) {
+		dirty = true
+	}
+
 	if entry.LastSeen <= 0 || nowSec-entry.LastSeen >= sessionWriteHeartbeatSec || nowSec < entry.LastSeen {
 		entry.LastSeen = nowSec
+		if usedTokens > 0 && nowSec > entry.DeltaUntil {
+			entry.LastTokens = usedTokens
+			entry.DeltaBase = usedTokens
+		}
 		dirty = true
 	}
 
 	if dirty {
-		writeJSONAtomic(sessDir, sessPath, entry)
+		writeJSONAtomicSweep(sessDir, sessPath, entry, !exists || nowSec%60 == 0)
 		if !exists {
 			pruneSessionFiles(sessDir, maxSessionHist)
 		}
@@ -330,6 +361,46 @@ func loadAndUpdateSessionState(stateDir string, data *StatusLineData, usedTokens
 		view.ActiveDeltaTokens = entry.DeltaTokens
 	}
 	return view
+}
+
+func applySessionTokenDelta(entry *sessionStateEntry, usedTokens int, nowSec int64) bool {
+	if usedTokens <= 0 {
+		return false
+	}
+	if entry.LastTokens <= 0 {
+		entry.LastTokens = usedTokens
+		entry.DeltaBase = usedTokens
+		return true
+	}
+	if usedTokens < entry.LastTokens {
+		// Context compaction or reset: reset baseline cleanly.
+		entry.LastTokens = usedTokens
+		entry.DeltaBase = usedTokens
+		entry.DeltaTokens = 0
+		entry.DeltaUntil = 0
+		return true
+	}
+	if usedTokens <= entry.LastTokens {
+		return false
+	}
+
+	base := entry.DeltaBase
+	if nowSec > entry.DeltaUntil {
+		if base <= 0 || base >= entry.LastTokens || entry.LastTokens-base >= 500 {
+			base = entry.LastTokens
+		}
+	} else if base <= 0 {
+		base = entry.LastTokens
+	}
+	jump := usedTokens - base
+	if jump >= 500 && (nowSec > entry.DeltaUntil || usedTokens-entry.LastTokens >= 500) {
+		entry.DeltaBase = base
+		entry.DeltaTokens = jump
+		entry.DeltaUntil = nowSec + deltaShowSec
+		entry.LastTokens = usedTokens
+		return true
+	}
+	return false
 }
 
 func pruneSessionFiles(sessDir string, maxFiles int) {

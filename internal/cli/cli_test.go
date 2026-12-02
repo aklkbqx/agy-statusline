@@ -444,3 +444,254 @@ func TestBinaryAsyncGitRefreshDoesNotHangStdoutPipe(t *testing.T) {
 		t.Fatalf("expected background _refresh-git to refresh modified count (~1) in cache")
 	}
 }
+
+func TestCLIThemeSwitchAndAutoReset(t *testing.T) {
+	dir := t.TempDir()
+	settingsPath := filepath.Join(dir, "settings.json")
+	_ = os.WriteFile(settingsPath, []byte(`{"colorScheme":"nord"}`), 0o600)
+
+	env := envMap(map[string]string{
+		"HOME":              dir,
+		"AGY_SETTINGS_PATH": settingsPath,
+		"AGY_SWAP_DIR":      filepath.Join(dir, "no-swap"),
+		"NO_COLOR":          "1",
+	})
+	var stdout, stderr bytes.Buffer
+
+	// Default status comes from settings.json ("nord").
+	if code := Run([]string{"theme"}, strings.NewReader(""), &stdout, &stderr, "0.2.0", "test", env); code != 0 {
+		t.Fatalf("theme status failed (%d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Active theme: nord (source=settings.json)") {
+		t.Fatalf("unexpected theme status output:\n%s", stdout.String())
+	}
+
+	// Invalid theme exits 2.
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"theme", "invalid-nope"}, strings.NewReader(""), &stdout, &stderr, "0.2.0", "test", env); code != 2 {
+		t.Fatalf("expected exit 2 for unknown theme, got %d", code)
+	}
+	if !strings.Contains(stderr.String(), "Available themes:") {
+		t.Fatalf("expected available themes list on error, got:\n%s", stderr.String())
+	}
+
+	// Persist catppuccin-latte.
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"theme", "catppuccin-latte"}, strings.NewReader(""), &stdout, &stderr, "0.2.0", "test", env); code != 0 {
+		t.Fatalf("theme switch failed (%d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `Theme set to "catppuccin-latte"`) {
+		t.Fatalf("unexpected switch output:\n%s", stdout.String())
+	}
+
+	// Status and doctor now show config source.
+	stdout.Reset()
+	if code := Run([]string{"theme"}, strings.NewReader(""), &stdout, &stderr, "0.2.0", "test", env); code != 0 || !strings.Contains(stdout.String(), "Active theme: catppuccin-latte (source=config)") {
+		t.Fatalf("expected config source after switch, got:\n%s", stdout.String())
+	}
+	stdout.Reset()
+	if code := Run([]string{"doctor", "--settings", settingsPath}, strings.NewReader(""), &stdout, &stderr, "0.2.0", "test", env); code != 0 || !strings.Contains(stdout.String(), "catppuccin-latte (source=config") {
+		t.Fatalf("expected doctor to report saved theme source=config, got:\n%s", stdout.String())
+	}
+
+	// Category filter shows only light themes.
+	stdout.Reset()
+	if code := Run([]string{"themes", "--category", "light"}, strings.NewReader(""), &stdout, &stderr, "0.2.0", "test", env); code != 0 {
+		t.Fatalf("themes --category light failed (%d): %s", code, stderr.String())
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "catppuccin-latte") || !strings.Contains(out, "github-light") || strings.Contains(out, "tokyo-night") {
+		t.Fatalf("unexpected light themes filter output:\n%s", out)
+	}
+
+	// Revert via theme auto.
+	stdout.Reset()
+	if code := Run([]string{"theme", "auto"}, strings.NewReader(""), &stdout, &stderr, "0.2.0", "test", env); code != 0 {
+		t.Fatalf("theme auto failed (%d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "active theme : nord (source=settings.json)") {
+		t.Fatalf("expected revert to settings.json nord, got:\n%s", stdout.String())
+	}
+}
+
+func TestConfigCommandsAndNonTTYStudioFallback(t *testing.T) {
+	dir := t.TempDir()
+	cfgDir := filepath.Join(dir, "cfg")
+	settingsPath := filepath.Join(dir, "settings.json")
+	_ = os.WriteFile(settingsPath, []byte(`{"colorScheme":"tokyo night"}`), 0o600)
+
+	env := envMap(map[string]string{
+		"HOME":                      dir,
+		"AGY_STATUSLINE_CONFIG_DIR": cfgDir,
+		"AGY_SETTINGS_PATH":         settingsPath,
+		"AGY_SWAP_DIR":              filepath.Join(dir, "no-swap"),
+		"NO_COLOR":                  "1",
+	})
+
+	var stdout, stderr bytes.Buffer
+
+	// config path prints config.json location.
+	if code := Run([]string{"config", "path"}, strings.NewReader(""), &stdout, &stderr, "0.2.0", "test", env); code != 0 {
+		t.Fatalf("config path failed (%d): %s", code, stderr.String())
+	}
+	wantPath := filepath.Join(cfgDir, "config.json")
+	if strings.TrimSpace(stdout.String()) != wantPath {
+		t.Fatalf("config path = %q, want %q", strings.TrimSpace(stdout.String()), wantPath)
+	}
+
+	// config show with no file reports defaults.
+	stdout.Reset()
+	if code := Run([]string{"config", "show"}, strings.NewReader(""), &stdout, &stderr, "0.2.0", "test", env); code != 0 {
+		t.Fatalf("config show failed (%d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "(defaults)") || !strings.Contains(stdout.String(), "{}") {
+		t.Fatalf("unexpected default config show output:\n%s", stdout.String())
+	}
+
+	// Non-TTY `ui` and `studio` fail cleanly with exit 2.
+	for _, sub := range []string{"ui", "studio"} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := Run([]string{sub}, strings.NewReader(""), &stdout, &stderr, "0.2.0", "test", env); code != 2 {
+			t.Fatalf("%s on non-TTY: got code=%d want 2", sub, code)
+		}
+		if !strings.Contains(stderr.String(), "interactive terminal (TTY) required") {
+			t.Fatalf("%s non-TTY error missing hint: %q", sub, stderr.String())
+		}
+	}
+
+	// Save custom config JSON and verify config show, demo, no-args fallback, theme sync, and reset.
+	customJSON := `{
+  "theme": "nord",
+  "gauge_style": "ascii",
+  "separator_style": "pipe",
+  "single_line": true
+}
+`
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(wantPath, []byte(customJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-TTY `config` (no subcommand) prints config show.
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"config"}, strings.NewReader(""), &stdout, &stderr, "0.2.0", "test", env); code != 0 {
+		t.Fatalf("non-TTY config failed (%d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "(saved)") || !strings.Contains(stdout.String(), `"gauge_style": "ascii"`) {
+		t.Fatalf("unexpected saved config show output:\n%s", stdout.String())
+	}
+
+	// Non-TTY no-args & demo pick up saved gauge_style and separator_style.
+	stdout.Reset()
+	if code := Run(nil, strings.NewReader(""), &stdout, &stderr, "0.2.0", "test", env); code != 0 {
+		t.Fatalf("non-TTY no-args failed (%d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "TUI Studio") || !strings.Contains(stdout.String(), "#") || !strings.Contains(stdout.String(), " │ ") {
+		t.Fatalf("expected no-args fallback to reflect saved ASCII/pipe config and mention TUI Studio:\n%s", stdout.String())
+	}
+
+	stdout.Reset()
+	if code := Run([]string{"demo", "--width", "120"}, strings.NewReader(""), &stdout, &stderr, "0.2.0", "test", env); code != 0 {
+		t.Fatalf("demo failed (%d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "#") || !strings.Contains(stdout.String(), " │ ") {
+		t.Fatalf("expected demo to reflect saved ASCII/pipe config:\n%s", stdout.String())
+	}
+
+	// theme switch updates config.json while keeping gauge_style.
+	stdout.Reset()
+	if code := Run([]string{"theme", "dracula"}, strings.NewReader(""), &stdout, &stderr, "0.2.0", "test", env); code != 0 {
+		t.Fatalf("theme dracula failed (%d): %s", code, stderr.String())
+	}
+	stdout.Reset()
+	_ = Run([]string{"config", "show"}, strings.NewReader(""), &stdout, &stderr, "0.2.0", "test", env)
+	if !strings.Contains(stdout.String(), `"theme": "dracula"`) || !strings.Contains(stdout.String(), `"gauge_style": "ascii"`) {
+		t.Fatalf("expected theme command to sync cleanly into config.json:\n%s", stdout.String())
+	}
+
+	// config reset deletes config.json.
+	stdout.Reset()
+	if code := Run([]string{"config", "reset"}, strings.NewReader(""), &stdout, &stderr, "0.2.0", "test", env); code != 0 {
+		t.Fatalf("config reset failed (%d): %s", code, stderr.String())
+	}
+	if _, err := os.Stat(wantPath); !os.IsNotExist(err) {
+		t.Fatalf("expected config reset to delete %s", wantPath)
+	}
+
+	// Unknown config subcommand exits 2.
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"config", "bogus"}, strings.NewReader(""), &stdout, &stderr, "0.2.0", "test", env); code != 2 {
+		t.Fatalf("expected exit 2 for unknown config subcommand, got %d", code)
+	}
+}
+
+func TestCLILayoutCommandsAndDemoLayoutFlag(t *testing.T) {
+	dir := t.TempDir()
+	cfgDir := filepath.Join(dir, "cfg")
+	env := envMap(map[string]string{
+		"HOME":                      dir,
+		"AGY_STATUSLINE_CONFIG_DIR": cfgDir,
+		"AGY_SWAP_DIR":              filepath.Join(dir, "no-swap"),
+		"NO_COLOR":                  "1",
+	})
+
+	var stdout, stderr bytes.Buffer
+
+	// layouts lists all 8 archetypes cleanly.
+	if code := Run([]string{"layouts", "--compact"}, strings.NewReader(""), &stdout, &stderr, "0.2.0", "test", env); code != 0 {
+		t.Fatalf("layouts --compact failed (%d): %s", code, stderr.String())
+	}
+	for _, want := range []string{"cockpit", "powerline", "pills", "stacked", "centered", "dashboard", "ticker", "zen"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Fatalf("layouts missing %q:\n%s", want, stdout.String())
+		}
+	}
+
+	// Switch layout to stacked and verify config.json + layout status.
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"layout", "stacked"}, strings.NewReader(""), &stdout, &stderr, "0.2.0", "test", env); code != 0 {
+		t.Fatalf("layout stacked failed (%d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `Layout set to "stacked"`) {
+		t.Fatalf("unexpected layout switch output:\n%s", stdout.String())
+	}
+
+	stdout.Reset()
+	if code := Run([]string{"layout"}, strings.NewReader(""), &stdout, &stderr, "0.2.0", "test", env); code != 0 || !strings.Contains(stdout.String(), "Active layout: stacked") {
+		t.Fatalf("expected active layout stacked, got code=%d out=%q", code, stdout.String())
+	}
+
+	// demo --layout dashboard renders framed header.
+	stdout.Reset()
+	if code := Run([]string{"demo", "--layout", "dashboard", "--width", "120"}, strings.NewReader(""), &stdout, &stderr, "0.2.0", "test", env); code != 0 {
+		t.Fatalf("demo --layout dashboard failed (%d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "┌") {
+		t.Fatalf("expected framed dashboard header in demo --layout dashboard:\n%s", stdout.String())
+	}
+
+	// Unknown layout exits 2.
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"layout", "nope"}, strings.NewReader(""), &stdout, &stderr, "0.2.0", "test", env); code != 2 {
+		t.Fatalf("expected exit 2 for unknown layout, got %d", code)
+	}
+
+	// layout reset reverts to cockpit.
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"layout", "reset"}, strings.NewReader(""), &stdout, &stderr, "0.2.0", "test", env); code != 0 {
+		t.Fatalf("layout reset failed (%d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `default "cockpit"`) {
+		t.Fatalf("unexpected layout reset output:\n%s", stdout.String())
+	}
+}

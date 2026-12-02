@@ -1,7 +1,6 @@
 package hud
 
 import (
-	"encoding/json"
 	"math"
 	"os"
 	"path/filepath"
@@ -11,6 +10,9 @@ import (
 )
 
 const fleetStaleAfter = 15 * time.Minute
+
+func mathFloat64Bits(f float64) uint64     { return math.Float64bits(f) }
+func mathFloat64FromBits(b uint64) float64 { return math.Float64frombits(b) }
 
 // ActiveFamily classifies the current model into "3p" (Claude/GPT) or "gemini".
 func ActiveFamily(model *ModelInfo) string {
@@ -90,6 +92,17 @@ func LoadAgySwapInfo(
 	now time.Time,
 	getenv func(string) string,
 ) AgySwapInfo {
+	return loadAgySwapInfoWithStateDir(ResolveStateDir(getenv), data, family, fleetCache, now, getenv)
+}
+
+func loadAgySwapInfoWithStateDir(
+	stateDir string,
+	data *StatusLineData,
+	family string,
+	fleetCache map[string]fleetCacheEntry,
+	now time.Time,
+	getenv func(string) string,
+) AgySwapInfo {
 	var email, planTier string
 	var hasQuota bool
 	if data != nil {
@@ -109,45 +122,48 @@ func LoadAgySwapInfo(
 		return out
 	}
 
-	var cfg agySwapConfig
-	if rawCfg, err := os.ReadFile(filepath.Join(dir, "config.json")); err == nil {
-		_ = json.Unmarshal(rawCfg, &cfg)
-	}
-	minPct := cfg.Policy.MinRemainingPct
-	if minPct <= 0 {
-		minPct = 10
-	}
-
-	var accounts map[string]agySwapAccount
-	if rawAcc, err := os.ReadFile(filepath.Join(dir, "accounts.json")); err == nil {
-		_ = json.Unmarshal(rawAcc, &accounts)
-	}
-
-	out.TotalAccounts = len(accounts)
-	if email != "" {
-		out.Alias = resolveAlias(email, cfg.Aliases, accounts)
-	}
-
-	if len(accounts) == 0 {
+	idx, ok := loadCompiledSwapIndex(stateDir, dir)
+	if !ok {
+		if email != "" {
+			out.Alias = emailLocalFallback(email)
+		}
 		return out
 	}
 
-	for key, acc := range accounts {
-		accEmail := strings.TrimSpace(acc.Email)
-		if accEmail == "" {
-			accEmail = key
+	out.TotalAccounts = len(idx.Accounts)
+	emailLower := strings.ToLower(email)
+	if email != "" {
+		if a, found := idx.AliasByEmail[emailLower]; found {
+			out.Alias = a
 		}
-		if email != "" && strings.EqualFold(accEmail, email) {
-			if out.ActiveTier == "" && acc.QuotaSnapshot != nil {
-				out.ActiveTier = parseTierLabel(acc.QuotaSnapshot.Tier)
+	}
+
+	if len(idx.Accounts) == 0 {
+		if email != "" && out.Alias == "" {
+			out.Alias = emailLocalFallback(email)
+		}
+		return out
+	}
+
+	nowNano := now.UnixNano()
+	out.Fleet = make([]FleetAccountView, 0, len(idx.Accounts))
+
+	for i := range idx.Accounts {
+		acc := &idx.Accounts[i]
+		if emailLower != "" && acc.EmailLower == emailLower {
+			if out.Alias == "" {
+				out.Alias = acc.Alias
 			}
-			if !hasQuota && acc.QuotaSnapshot != nil {
-				out.FallbackQuota = snapshotToBuckets(acc.QuotaSnapshot, now)
+			if out.ActiveTier == "" && acc.Tier != "" {
+				out.ActiveTier = acc.Tier
+			}
+			if !hasQuota && len(acc.Buckets) > 0 {
+				out.FallbackQuota = evalCompiledBucketsMap(acc, nowNano)
 			}
 			continue
 		}
 
-		fv := buildFleetAccountView(accEmail, acc, cfg.Aliases, accounts, fleetCache, family, minPct, now)
+		fv := buildCompiledFleetAccountView(acc, fleetCache, family, idx.MinRemainingPct, now, nowNano)
 		if fv.Status == "ready" {
 			out.ReadyReserves++
 		}
@@ -160,75 +176,82 @@ func LoadAgySwapInfo(
 		out.Fleet = append(out.Fleet, fv)
 	}
 
+	if email != "" && out.Alias == "" {
+		out.Alias = emailLocalFallback(email)
+	}
+
 	sortFleetAccounts(out.Fleet)
 	return out
 }
 
-func buildFleetAccountView(
-	email string,
-	acc agySwapAccount,
-	aliases map[string]string,
-	accounts map[string]agySwapAccount,
+func buildCompiledFleetAccountView(
+	acc *compiledSwapAccount,
 	fleetCache map[string]fleetCacheEntry,
 	family string,
 	minPct int,
 	now time.Time,
+	nowNano int64,
 ) FleetAccountView {
-	alias := resolveAlias(email, aliases, accounts)
-	tier := ""
-	var buckets map[string]QuotaBucket
-	var snapObs time.Time
-	hasSnapObs := false
-	var effectiveObs time.Time
-	hasEffectiveObs := false
+	tier := acc.Tier
+	hasEffectiveObs := acc.HasObserved
+	effectiveObsNano := acc.ObservedUnixNano
 
-	if acc.QuotaSnapshot != nil {
-		tier = parseTierLabel(acc.QuotaSnapshot.Tier)
-		buckets = snapshotToBuckets(acc.QuotaSnapshot, now)
-		snapObs, hasSnapObs = parseTimestamp(acc.QuotaSnapshot.ObservedAt)
-		effectiveObs, hasEffectiveObs = snapObs, hasSnapObs
-	}
-
-	if cached, ok := fleetCache[strings.ToLower(strings.TrimSpace(email))]; ok && len(cached.Quota) > 0 {
-		cacheObs, hasCacheObs := parseTimestamp(cached.ObservedAt)
-		if !hasSnapObs || (hasCacheObs && cacheObs.After(snapObs)) {
-			buckets = normalizeCachedBuckets(cached.Quota, cacheObs, hasCacheObs, now)
-			effectiveObs, hasEffectiveObs = cacheObs, hasCacheObs
-			if tier == "" && cached.Tier != "" {
-				tier = cached.Tier
+	var cachedBuckets map[string]QuotaBucket
+	useCached := false
+	if len(fleetCache) > 0 {
+		if cached, ok := fleetCache[acc.EmailLower]; ok && len(cached.Quota) > 0 {
+			cacheObs, hasCacheObs := parseTimestamp(cached.ObservedAt)
+			if !acc.HasObserved || (hasCacheObs && cacheObs.UnixNano() > acc.ObservedUnixNano) {
+				cachedBuckets = normalizeCachedBuckets(cached.Quota, cacheObs, hasCacheObs, now)
+				useCached = true
+				hasEffectiveObs = hasCacheObs
+				if hasCacheObs {
+					effectiveObsNano = cacheObs.UnixNano()
+				}
+				if tier == "" && cached.Tier != "" {
+					tier = cached.Tier
+				}
 			}
 		}
 	}
 
 	view := FleetAccountView{
-		Email: email,
-		Alias: alias,
+		Email: acc.Email,
+		Alias: acc.Alias,
 		Tier:  tier,
 	}
-	if hasEffectiveObs {
-		if age := now.Sub(effectiveObs); age > 0 {
-			view.AgeSeconds = int64(age.Seconds())
-			view.Stale = age >= fleetStaleAfter
-		}
+	if hasEffectiveObs && nowNano > effectiveObsNano {
+		age := time.Duration(nowNano - effectiveObsNano)
+		view.AgeSeconds = int64(age.Seconds())
+		view.Stale = age >= fleetStaleAfter
 	}
 
-	if strings.TrimSpace(acc.SecretRef) == "" {
+	if !acc.HasSecret {
 		view.Status = "unavailable"
 		return view
 	}
 
 	secFam, _ := secondaryFamily(family)
-	priCooldown := maxFamilyCooldown(acc.QuotaLimits, family, now)
-	secCooldown := maxFamilyCooldown(acc.QuotaLimits, secFam, now)
+	priCooldown := maxCompiledCooldown(acc.Cooldowns, family, nowNano)
+	secCooldown := maxCompiledCooldown(acc.Cooldowns, secFam, nowNano)
 
-	pri5h, hasPri5h := lookupBucket(buckets, family, "5h")
-	pri7d, hasPri7d := lookupBucket(buckets, family, "weekly")
-	priMin, hasPri := poolMinRemainingPct(pri5h, hasPri5h, pri7d, hasPri7d)
-	priExhaustWait := minPoolResetWait(pri5h, hasPri5h, pri7d, hasPri7d, minPct, now)
+	var priMin, secMin float64
+	var hasPri, hasSec bool
+	var priExhaustWait int64
 
-	sec5h, hasSec5h := lookupBucket(buckets, secFam, "5h")
-	sec7d, hasSec7d := lookupBucket(buckets, secFam, "weekly")
-	secMin, hasSec := poolMinRemainingPct(sec5h, hasSec5h, sec7d, hasSec7d)
+	if useCached {
+		pri5h, hasPri5h := lookupBucket(cachedBuckets, family, "5h")
+		pri7d, hasPri7d := lookupBucket(cachedBuckets, family, "weekly")
+		priMin, hasPri = poolMinRemainingPct(pri5h, hasPri5h, pri7d, hasPri7d)
+		priExhaustWait = minPoolResetWait(pri5h, hasPri5h, pri7d, hasPri7d, minPct, now)
+
+		sec5h, hasSec5h := lookupBucket(cachedBuckets, secFam, "5h")
+		sec7d, hasSec7d := lookupBucket(cachedBuckets, secFam, "weekly")
+		secMin, hasSec = poolMinRemainingPct(sec5h, hasSec5h, sec7d, hasSec7d)
+	} else {
+		priMin, hasPri, priExhaustWait = evalCompiledPool(acc, family, minPct, nowNano)
+		secMin, hasSec, _ = evalCompiledPool(acc, secFam, minPct, nowNano)
+	}
 
 	view.PrimaryPct = priMin
 	view.SecondaryPct = secMin
@@ -260,6 +283,79 @@ func buildFleetAccountView(
 	return view
 }
 
+func evalCompiledPool(acc *compiledSwapAccount, family string, minPct int, nowNano int64) (minPctOut float64, hasAny bool, maxWait int64) {
+	b5, has5 := lookupCompiledBucket(acc.Buckets, family, "5h")
+	b7, has7 := lookupCompiledBucket(acc.Buckets, family, "weekly")
+	if !has5 && !has7 {
+		return 0, false, 0
+	}
+	var p5, p7 float64
+	if has5 {
+		var rst int64
+		var hasRst bool
+		p5, rst, hasRst = evalCompiledBucket(b5, acc.HasObserved, acc.ObservedUnixNano, nowNano)
+		if p5 < float64(minPct) && hasRst && rst > maxWait {
+			maxWait = rst
+		}
+	}
+	if has7 {
+		var rst int64
+		var hasRst bool
+		p7, rst, hasRst = evalCompiledBucket(b7, acc.HasObserved, acc.ObservedUnixNano, nowNano)
+		if p7 < float64(minPct) && hasRst && rst > maxWait {
+			maxWait = rst
+		}
+	}
+	switch {
+	case has5 && !has7:
+		return p5, true, maxWait
+	case !has5 && has7:
+		return p7, true, maxWait
+	case p5 <= p7:
+		return p5, true, maxWait
+	default:
+		return p7, true, maxWait
+	}
+}
+
+func lookupCompiledBucket(buckets []compiledBucket, family, window string) (compiledBucket, bool) {
+	if len(buckets) == 0 {
+		return compiledBucket{}, false
+	}
+	keys := bucketCandidateKeys(family, window)
+	for _, key := range keys {
+		for _, b := range buckets {
+			if b.ID == key {
+				return b, true
+			}
+		}
+	}
+	for _, b := range buckets {
+		lk := strings.ToLower(b.ID)
+		if (strings.Contains(lk, family) || (family == "3p" && strings.Contains(lk, "claude"))) &&
+			(strings.Contains(lk, window) || (window == "weekly" && strings.Contains(lk, "7d"))) {
+			return b, true
+		}
+	}
+	return compiledBucket{}, false
+}
+
+func maxCompiledCooldown(cooldowns []compiledCooldown, family string, nowNano int64) int64 {
+	var maxSec int64
+	for _, cd := range cooldowns {
+		if cd.ResetUnixNano <= nowNano {
+			continue
+		}
+		if limitMatchesFamily(cd.Family, family) {
+			sec := (cd.ResetUnixNano - nowNano) / int64(time.Second)
+			if sec > maxSec {
+				maxSec = sec
+			}
+		}
+	}
+	return maxSec
+}
+
 func normalizeCachedBuckets(raw map[string]QuotaBucket, observedAt time.Time, hasObserved bool, now time.Time) map[string]QuotaBucket {
 	out := make(map[string]QuotaBucket, len(raw))
 	for k, b := range raw {
@@ -287,36 +383,16 @@ func normalizeCachedBuckets(raw map[string]QuotaBucket, observedAt time.Time, ha
 	return out
 }
 
-func maxFamilyCooldown(limits map[string]agySwapQuotaLimit, family string, now time.Time) int64 {
-	var maxSec int64
-	for _, lim := range limits {
-		ts, ok := parseTimestamp(lim.ResetAt)
-		if !ok || !ts.After(now) {
-			continue
-		}
-		if limitMatchesFamily(lim.Family, family) {
-			sec := int64(ts.Sub(now).Seconds())
-			if sec > maxSec {
-				maxSec = sec
-			}
-		}
-	}
-	return maxSec
-}
-
 func minPoolResetWait(b5h QuotaBucket, has5h bool, b7d QuotaBucket, has7d bool, minPct int, now time.Time) int64 {
 	var maxWait int64
-	for _, item := range []struct {
-		b  QuotaBucket
-		ok bool
-	}{{b5h, has5h}, {b7d, has7d}} {
-		if !item.ok {
-			continue
+	if has5h && bucketRemainingPct(b5h) < float64(minPct) {
+		if sec, ok := bucketResetSeconds(b5h, now); ok && sec > maxWait {
+			maxWait = sec
 		}
-		if bucketRemainingPct(item.b) < float64(minPct) {
-			if sec, ok := bucketResetSeconds(item.b, now); ok && sec > maxWait {
-				maxWait = sec
-			}
+	}
+	if has7d && bucketRemainingPct(b7d) < float64(minPct) {
+		if sec, ok := bucketResetSeconds(b7d, now); ok && sec > maxWait {
+			maxWait = sec
 		}
 	}
 	return maxWait
@@ -376,85 +452,12 @@ func sortFleetAccounts(fleet []FleetAccountView) {
 	})
 }
 
-func resolveAlias(email string, aliases map[string]string, accounts map[string]agySwapAccount) string {
-	if len(aliases) > 0 {
-		keys := make([]string, 0, len(aliases))
-		for k := range aliases {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			v := strings.TrimSpace(aliases[k])
-			if strings.EqualFold(v, email) && strings.TrimSpace(k) != "" {
-				return strings.TrimSpace(k)
-			}
-		}
-		for _, k := range keys {
-			if strings.EqualFold(k, email) && strings.TrimSpace(aliases[k]) != "" {
-				return strings.TrimSpace(aliases[k])
-			}
-		}
-	}
-	for k, acc := range accounts {
-		accEmail := strings.TrimSpace(acc.Email)
-		if accEmail == "" {
-			accEmail = k
-		}
-		if strings.EqualFold(accEmail, email) {
-			if name := strings.TrimSpace(acc.Name); name != "" {
-				return name
-			}
-		}
-	}
-	return emailLocalFallback(email)
-}
-
 func emailLocalFallback(email string) string {
 	local := strings.TrimSpace(email)
 	if at := strings.IndexByte(local, '@'); at > 0 {
 		local = local[:at]
 	}
 	return clip(local, 10)
-}
-
-func snapshotToBuckets(snap *agySwapQuotaSnapshot, now time.Time) map[string]QuotaBucket {
-	if snap == nil {
-		return nil
-	}
-	obs, hasObs := parseTimestamp(snap.ObservedAt)
-	out := make(map[string]QuotaBucket)
-	for _, grp := range snap.Groups {
-		for _, b := range grp.Buckets {
-			id := strings.TrimSpace(b.ID)
-			if id == "" {
-				continue
-			}
-			frac := b.RemainingFraction
-			var resetInPtr *int64
-			var resetTimePtr *string
-			if ts, ok := parseTimestamp(b.ResetAt); ok {
-				iso := ts.UTC().Format(time.RFC3339)
-				resetTimePtr = &iso
-				if !ts.After(now) {
-					if !hasObs || ts.After(obs) {
-						frac = 1.0
-					}
-					zero := int64(0)
-					resetInPtr = &zero
-				} else {
-					sec := int64(ts.Sub(now).Seconds())
-					resetInPtr = &sec
-				}
-			}
-			f := clamp(frac, 0, 1)
-			out[id] = QuotaBucket{
-				RemainingFraction: &f,
-				ResetTime:         resetTimePtr,
-				ResetInSeconds:    resetInPtr,
-			}
-		}
-	}
-	return out
 }
 
 func limitMatchesFamily(limitFamily, activeFam string) bool {

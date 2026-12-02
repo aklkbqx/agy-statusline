@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.2.0] - 2026-12-03
+
+### Added
+- **Interactive TUI Studio (`agy-statusline` / `ui` / `studio` / `config`)**: Zero-dependency full-screen customization studio with 6 tabs (`Themes`, `Layouts`, `Compose`, `Style`, `Widgets`, `Setup`), live HUD stage preview (`[p]` Live/Demo, `[a]` State, `[w]` Width), mouse & keyboard navigation, and **3 switchable workspace views** cycled with `v` (`Atelier` split-pane inspector, `Workbench` left-rail sidebar, `Cards` multi-column tile gallery).
+- **Multi-Layout Engine & Row/Zone Composer**: 8 built-in layout archetypes (`cockpit`, `powerline`, `pills`, `stacked`, `centered`, `dashboard`, `ticker`, `zen`) plus `custom` row/zone composition across Rows 1–3 (`Left`, `Center`, `Right`), segment chrome (`plain`, `pills`, `powerline`, `powerline-ascii`, `brackets`), alignment modes, spacing density, row divider rules, and meter formats (`bar-pct`, `pct-only`, `bar-only`, `pie`).
+- **21 Built-in Themes**: Expanded palette library across Dark (13), Light (4), and Accessibility/Native (4, including adaptive ANSI-16 `terminal` and Okabe-Ito colorblind palettes) with `agy-statusline themes` / `theme` CLI commands and automatic `settings.json` `colorScheme` matching.
+- **Persistent User Configuration (`~/.config/agy-statusline/config.json`)**: Atomic config writes with automatic legacy `theme` file inheritance, 19 per-widget visibility toggles, gauge/separator/pill/bar-scale styles, Git refresh profiles (`adaptive`, `fast`, `battery`, `sync`), low-quota swap threshold tuning, and `agy-statusline layout`, `layouts`, and `config` subcommands.
+
+### Improved
+- **Non-blocking SWR Git Cache & Hot-Path Performance**: Stale-while-revalidate Git polling with background refresh worker and locked atomic state writes keeping piped-stdin HUD renders sub-millisecond with zero external dependencies.
+
 ## [0.1.1] - 2026-11-19
 
 ### Fixed

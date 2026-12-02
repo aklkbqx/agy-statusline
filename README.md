@@ -25,18 +25,19 @@
 
 </div>
 
-`agy-statusline` replaces shell/jq scripts with a single zero-dependency Go binary (`~3ms` cached execution) tailored for `agy`. It aligns flush across your full terminal width, matches `agy`'s color scheme automatically, tracks live Gemini & Claude/GPT quota burn rates, and turns [`agy-swap`](https://agy-swap.aklkbqx.com/) ([repo](https://github.com/aklkbqx/agy-swap)) into a live multi-account Fleet Deck underneath your prompt.
+`agy-statusline` replaces shell/jq scripts with a single zero-dependency static Go binary tailored for `agy`. It aligns flush across your full terminal width, matches `agy`'s color scheme automatically (or opens an interactive TUI Studio when run directly in a terminal to customize themes, layouts, gauges, separators, and widgets), tracks live Gemini & Claude/GPT quota burn rates, and turns [`agy-swap`](https://agy-swap.aklkbqx.com/) ([repo](https://github.com/aklkbqx/agy-swap)) into a live multi-account Fleet Deck underneath your prompt.
 
 ## Why agy-statusline
 
+- **Minimal CPU & RAM footprint**: Runs single-threaded (`GOMAXPROCS=1`, `GOGC=off` on hot render paths) with `CGO_ENABLED=0`, measure-before-render width math, zero-alloc precompiled ANSI tables, and a compiled binary `agy-swap` index (`swap-cache.bin`) that skips JSON & RFC3339 re-parsing when `accounts.json`/`config.json` haven't changed.
 - **Full-width Left ↔ Right layout**: Snaps flush to your exact `terminal_width` right below `agy`'s native mode/model line across 7 responsive breakpoints — collapsing cleanly down to 28-column split panes without wrapping.
 - **Seamless half-step laser gauges**: Uses crisp 1-cell Box-Drawing glyphs (`━╸─`) instead of gapped blocks or wide emojis, with zero-width Thai/Unicode combining-mark width math (`DisplayWidth`) so alignment stays exact on every font.
 - **Multi-account `agy-swap` Fleet Deck (Row 2)**: Shows all reserve accounts sorted by readiness (`ready` → `partial` → `cooldown` → `unavailable`), detects pool-specific availability (e.g. `Gemini` in cooldown while `3P` is `100%` ready), and maintains live cross-account quota memory when you switch sessions.
-- **Zero-CPU hardware-pulsed indicators**:
+- **Realtime indicators & streaming deltas**:
   1. **Active turn beacon**: Hardware SGR `5` pulsing cyan beacon (`◆`), crisp active status pill (`THINKING`, `TOOL`, `STREAM`), illuminated laser gauge tip, and pulsing subagent badge (`◈2`) — stays smooth even between event-driven `agy` refreshes (`AGY_STATUSLINE_NO_BLINK=1` turns blink off).
-  2. **Critical & swap alerts**: Terminal hardware SGR `5` pulse on critical `<= 15%` quota, `CONFIRM` prompts (`◉`), and the `#1` ready swap account (`⇄`).
-  3. **Live session delta**: Tracks `+Nk` token jumps for 8 seconds and elapsed conversation time (`◴14m`).
-- **Non-blocking SWR Git porcelain**: Stat-invalidates immediately on `.git/HEAD`, `.git/index`, and ref mutations (instant branch updates on frame 0), refreshes `git status --porcelain=v2 --branch` with `GIT_OPTIONAL_LOCKS=0` asynchronously via stale-while-revalidate (2s TTL), and shows linked worktree (`⧉`), staged/modified/untracked/conflict counts, and ahead/behind arrows.
+  2. **Critical & swap alerts**: Terminal hardware SGR `5` pulse on critical `<= 15%` quota, `CONFIRM` prompts (`◉`), and the `#1` ready swap account (`⇄`), plus live sub-minute reset countdowns (`42s`, `9s`).
+  3. **Live streaming delta**: Accumulates consecutive small token increments into `+Nk` jumps for 8 seconds (zero disk writes until `+500` tokens or 120s heartbeat) alongside elapsed conversation time (`◴14m`).
+- **Adaptive activity-aware Git SWR**: Stat-invalidates immediately on `.git/HEAD`, `.git/index`, ref mutations, and repo directory mtimes (instant branch updates on frame 0), refreshes `git status --porcelain=v2 --branch` with `GIT_OPTIONAL_LOCKS=0` asynchronously via stale-while-revalidate (`1s` TTL while working, `1.5s` when dirty, `8s` when idle & clean), and shows linked worktree (`⧉`), staged/modified/untracked/conflict counts, and ahead/behind arrows.
 
 ## Install
 
@@ -110,19 +111,19 @@ When `~/.gemini/agy-swap/accounts.json` is present, Row 2 displays your non-acti
 
 ## Themes
 
-`agy-statusline` auto-matches `~/.gemini/antigravity-cli/settings.json` `"colorScheme"` or accepts `AGY_STATUSLINE_THEME`:
+`agy-statusline` includes **21 curated built-in palettes** (13 dark, 4 light, and 4 accessibility/native modes). Theme precedence is `AGY_STATUSLINE_THEME` → saved CLI preference (`agy-statusline theme <name>`) → `~/.gemini/antigravity-cli/settings.json` `"colorScheme"` → `tokyo-night`:
 
-- `tokyo-night` *(default)*
-- `catppuccin`
-- `gruvbox`
-- `nord`
-- `dracula`
-- `mono`
+- **Dark**: `tokyo-night` *(default)*, `catppuccin` *(Mocha)*, `catppuccin-frappe`, `gruvbox`, `nord`, `dracula`, `rose-pine`, `kanagawa`, `everforest`, `one-dark`, `solarized-dark`, `github-dark`, `cyberpunk`
+- **Light**: `catppuccin-latte`, `solarized-light`, `github-light`, `rose-pine-dawn`
+- **Accessibility & Native**: `colorblind-dark`, `colorblind-light`, `terminal` *(adaptive ANSI-16 inheriting your terminal's own colors)*, `mono`
 
-Preview every palette in your terminal:
+Browse palettes and switch live without editing environment variables:
 
 ```sh
-agy-statusline themes
+agy-statusline themes                  # Preview all 21 palettes by category
+agy-statusline themes --category light # Filter dark | light | special (add --full for 2-row demos)
+agy-statusline theme catppuccin-latte  # Persist your preferred theme
+agy-statusline theme auto              # Revert to auto-matching settings.json colorScheme
 ```
 
 See [docs/configuration.md](docs/configuration.md) for all environment variables and `settings.json` options.
@@ -130,12 +131,18 @@ See [docs/configuration.md](docs/configuration.md) for all environment variables
 ## Commands
 
 ```sh
-agy-statusline install      # Configure ~/.gemini/antigravity-cli/settings.json safely
-agy-statusline uninstall    # Revert statusLine to default empty config
-agy-statusline doctor       # Inspect binary, settings.json, git, and agy-swap (counts only)
-agy-statusline demo --all   # Preview 142 / 96 / 52-column layouts with synthetic data
-agy-statusline themes       # Preview all built-in palettes
-agy-statusline version      # Print version and build metadata
+agy-statusline                   # Launch interactive TUI Studio (6 tabs: Themes, Layouts, Compose, Style, Widgets, Setup)
+agy-statusline ui [--no-mouse]   # Explicitly open TUI Studio (alias: studio)
+agy-statusline layout [name]     # Show or switch persistent layout (cockpit, powerline, pills, stacked, centered, dashboard, ticker, zen)
+agy-statusline layouts [flags]   # Preview all 8 built-in HUD layouts (--compact, --width)
+agy-statusline config [subcmd]   # Open TUI Studio or run config show | path | reset
+agy-statusline install           # Configure ~/.gemini/antigravity-cli/settings.json safely
+agy-statusline uninstall         # Revert statusLine to default empty config
+agy-statusline doctor            # Inspect binary, settings.json, git, theme source, and agy-swap
+agy-statusline demo --all        # Preview 142 / 96 / 52-column layouts (--layout, --theme, --state)
+agy-statusline theme [name|auto] # Show or switch persistent theme override
+agy-statusline themes [flags]    # Preview all 21 palettes (--category, --full, --width)
+agy-statusline version           # Print version and build metadata
 ```
 
 ## Troubleshooting

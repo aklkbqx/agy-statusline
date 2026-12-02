@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -15,7 +13,7 @@ import (
 	"github.com/aklkbqx/agy-statusline/internal/hud"
 )
 
-// Run executes the requested subcommand or interactive preview.
+// Run executes the requested subcommand, launches TUI Studio on a TTY, or prints a demo fallback.
 func Run(
 	args []string,
 	stdin io.Reader,
@@ -29,6 +27,9 @@ func Run(
 		getenv = func(string) string { return "" }
 	}
 	if len(args) == 0 {
+		if inF, outF, ok := interactiveTTYFiles(stdin, stdout); ok {
+			return runStudioSession(false, "", inF, outF, stderr, version, buildID, getenv)
+		}
 		return RunInteractiveNoArgs(stdout, version, buildID, getenv)
 	}
 
@@ -44,6 +45,10 @@ func Run(
 			hud.RefreshGitCacheLocked(args[1], args[2], time.Now().UTC())
 		}
 		return 0
+	case "ui", "studio":
+		return cmdStudio(args[1:], stdin, stdout, stderr, version, buildID, getenv)
+	case "config":
+		return cmdConfig(args[1:], stdin, stdout, stderr, version, buildID, getenv)
 	case "install":
 		return cmdInstall(args[1:], stdout, stderr, getenv)
 	case "uninstall":
@@ -52,8 +57,14 @@ func Run(
 		return cmdDoctor(args[1:], stdout, stderr, version, buildID, getenv)
 	case "demo":
 		return cmdDemo(args[1:], stdout, stderr, getenv)
+	case "layout":
+		return cmdLayout(args[1:], stdout, stderr, getenv)
+	case "layouts":
+		return cmdLayouts(args[1:], stdout, stderr, getenv)
+	case "theme":
+		return cmdTheme(args[1:], stdout, stderr, getenv)
 	case "themes":
-		return cmdThemes(stdout, getenv)
+		return cmdThemes(args[1:], stdout, stderr, getenv)
 	case "version", "--version", "-v":
 		fmt.Fprintf(stdout, "agy-statusline v%s (%s)\n", version, buildID)
 		return 0
@@ -67,13 +78,13 @@ func Run(
 	}
 }
 
-// RunInteractiveNoArgs prints a live preview and onboarding hint when invoked directly in a terminal.
+// RunInteractiveNoArgs prints a live preview and onboarding hint when invoked without a TTY.
 func RunInteractiveNoArgs(stdout io.Writer, version, buildID string, getenv func(string) string) int {
 	fmt.Fprintf(stdout, "agy-statusline v%s (%s)\n\n", version, buildID)
 	width := resolveDemoWidth(0, getenv)
-	themeName := hud.ResolveThemeName("", getenv)
-	fmt.Fprintln(stdout, hud.RenderDemo(width, "idle", themeName, false, time.Now().UTC(), getenv))
-	fmt.Fprintln(stdout, "\nRun 'agy-statusline install' to enable in Antigravity CLI, or 'agy-statusline --help' for options.")
+	cfg := hud.LoadUserConfig(getenv)
+	fmt.Fprintln(stdout, hud.RenderDemoWithConfig(width, "idle", cfg, time.Now().UTC(), getenv))
+	fmt.Fprintln(stdout, "\nRun 'agy-statusline' in a terminal to open TUI Studio, 'agy-statusline install' to enable in Antigravity CLI, or 'agy-statusline --help' for options.")
 	return 0
 }
 
@@ -130,8 +141,9 @@ func cmdInstall(args []string, stdout, stderr io.Writer, getenv func(string) str
 		}
 		fmt.Fprintf(stdout, "  compat  : %s -> %s\n", rep.CompatShimPath, target)
 	}
+	cfg := hud.LoadUserConfig(getenv)
 	fmt.Fprintf(stdout, "  mode    : %s (stack_with_default=%v)\n\n", mode, stackWithDefault)
-	fmt.Fprintln(stdout, hud.RenderDemo(resolveDemoWidth(120, getenv), "idle", hud.ResolveThemeName("", getenv), false, time.Now().UTC(), getenv))
+	fmt.Fprintln(stdout, hud.RenderDemoWithConfig(resolveDemoWidth(120, getenv), "idle", cfg, time.Now().UTC(), getenv))
 	fmt.Fprintln(stdout, "\nIf an older open 'agy' window previously disabled its statusline, run '/statusline on' there (or restart agy).")
 	return 0
 }
@@ -162,163 +174,56 @@ func cmdUninstall(args []string, stdout, stderr io.Writer, getenv func(string) s
 	return 0
 }
 
-func cmdDoctor(args []string, stdout, stderr io.Writer, version, buildID string, getenv func(string) string) int {
-	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	settingsFlag := fs.String("settings", "", "Override path to Antigravity CLI settings.json")
-	if err := fs.Parse(args); err != nil {
-		return 2
-	}
-
-	settingsPath := strings.TrimSpace(*settingsFlag)
-	if settingsPath == "" {
-		settingsPath = DefaultSettingsPath(getenv)
-	}
-
-	exePath := "unknown"
-	if exe, err := os.Executable(); err == nil {
-		exePath = exe
-	}
-
-	rep := InspectSettings(settingsPath)
-	agyPath := findAgyBinary(getenv)
-	gitPath, gitErr := exec.LookPath("git")
-
-	swapDir := hud.ResolveAgySwapDir(getenv)
-	swapInfo := hud.LoadAgySwapInfo(nil, "gemini", nil, time.Now().UTC(), getenv)
-
-	resolvedTheme := hud.ResolveThemeName("", getenv)
-	termVal := getenv("TERM")
-	colorTerm := getenv("COLORTERM")
-	noColor := getenv("NO_COLOR")
-
-	stateDir := hud.ResolveStateDir(getenv)
-	orphanTemps := hud.CountOrphanedTemps(stateDir)
-	fmt.Fprintf(stdout, "agy-statusline doctor (v%s, %s)\n", version, buildID)
-	fmt.Fprintf(stdout, "  binary      : %s\n", exePath)
-	if orphanTemps > 0 {
-		fmt.Fprintf(stdout, "  state dir   : %s (%d orphaned temp files; auto-swept on next write)\n", stateDir, orphanTemps)
-	} else {
-		fmt.Fprintf(stdout, "  state dir   : %s (clean)\n", stateDir)
-	}
-
-	if !rep.Exists {
-		fmt.Fprintf(stdout, "  settings    : missing (%s)\n", rep.Path)
-	} else if !rep.Valid {
-		fmt.Fprintf(stdout, "  settings    : INVALID JSON (%s)\n", rep.Path)
-	} else {
-		enabled := rep.StatusLine.Enabled == nil || *rep.StatusLine.Enabled
-		guardLabel := "raw"
-		if rep.FailOpenGuard {
-			guardLabel = "fail-open (exit 0 fallback)"
-		}
-		fmt.Fprintf(stdout, "  settings    : valid (%s)\n", rep.Path)
-		fmt.Fprintf(stdout, "  statusLine  : type=%q enabled=%v stack_with_default=%v guard=%s command=%q\n",
-			rep.StatusLine.Type, enabled, rep.StatusLine.StackWithDefault, guardLabel, rep.StatusLine.Command)
-	}
-	if rep.CompatShimPath != "" {
-		target := rep.CompatShimTarget
-		if target == "" {
-			target = "(regular file)"
-		}
-		fmt.Fprintf(stdout, "  compat shim : %s -> %s\n", rep.CompatShimPath, target)
-	}
-
-	if agyPath != "" {
-		fmt.Fprintf(stdout, "  agy CLI     : %s\n", agyPath)
-	} else {
-		fmt.Fprintln(stdout, "  agy CLI     : not found on PATH or ~/.local/libexec/agy")
-	}
-
-	if gitErr == nil {
-		fmt.Fprintf(stdout, "  git         : %s\n", gitPath)
-	} else {
-		fmt.Fprintln(stdout, "  git         : not found")
-	}
-
-	if swapInfo.TotalAccounts > 0 {
-		freshNote := "fresh"
-		if swapInfo.StaleFleetCount > 0 {
-			freshNote = fmt.Sprintf("%d stale, oldest %s — run 'agy-swap limits' or 'agy-swap watch' to refresh",
-				swapInfo.StaleFleetCount, formatDoctorAge(swapInfo.OldestFleetAgeSec))
-		}
-		fmt.Fprintf(stdout, "  agy-swap    : detected (%d accounts, %d ready for Gemini, %s; 0 secrets read) [%s]\n",
-			swapInfo.TotalAccounts, swapInfo.ReadyReserves, freshNote, swapDir)
-	} else {
-		fmt.Fprintf(stdout, "  agy-swap    : not configured (%s)\n", swapDir)
-	}
-
-	fmt.Fprintf(stdout, "  theme       : %s (colorScheme=%q COLORTERM=%q TERM=%q NO_COLOR=%q)\n",
-		resolvedTheme, rep.ColorScheme, colorTerm, termVal, noColor)
-
-	if rep.Exists && !rep.Valid {
-		return 1
-	}
-	return 0
-}
-
-func formatDoctorAge(seconds int64) string {
-	if seconds < 60 {
-		return fmt.Sprintf("%ds", seconds)
-	}
-	mins := seconds / 60
-	if mins < 60 {
-		return fmt.Sprintf("%dm", mins)
-	}
-	hours := mins / 60
-	if hours < 24 {
-		return fmt.Sprintf("%dh%02dm", hours, mins%60)
-	}
-	return fmt.Sprintf("%dd%dh", hours/24, hours%24)
-}
-
-func findAgyBinary(getenv func(string) string) string {
-	if p, err := exec.LookPath("agy"); err == nil {
-		return p
-	}
-	home := strings.TrimSpace(getenv("HOME"))
-	if home == "" {
-		home, _ = os.UserHomeDir()
-	}
-	if home != "" {
-		for _, cand := range []string{
-			filepath.Join(home, ".local", "bin", "agy"),
-			filepath.Join(home, ".local", "libexec", "agy"),
-		} {
-			if st, err := os.Stat(cand); err == nil && !st.IsDir() {
-				return cand
-			}
-		}
-	}
-	return ""
-}
-
 func cmdDemo(args []string, stdout, stderr io.Writer, getenv func(string) string) int {
 	fs := flag.NewFlagSet("demo", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	width := fs.Int("width", 0, "Target terminal width (default: COLUMNS or 142)")
 	state := fs.String("state", "idle", "Agent state preview: idle | thinking | confirm")
 	themeFlag := fs.String("theme", "", "Theme name (see 'agy-statusline themes')")
+	layoutFlag := fs.String("layout", "", "Layout archetype (see 'agy-statusline layouts')")
 	singleLine := fs.Bool("single-line", false, "Render compact 1-line mode")
 	all := fs.Bool("all", false, "Render 3-tier responsive showcase (142, 96, 52 cols)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 
-	themeName := hud.ResolveThemeName(*themeFlag, getenv)
+	cfg := hud.LoadUserConfig(getenv)
+	if strings.TrimSpace(*themeFlag) != "" {
+		cfg.Theme = hud.ResolveThemeName(*themeFlag, getenv)
+	}
+	if strings.TrimSpace(*layoutFlag) != "" {
+		id, ok := hud.IsValidLayoutID(*layoutFlag)
+		if !ok {
+			fmt.Fprintf(stderr, "agy-statusline demo: unknown layout %q (available: %s)\n",
+				*layoutFlag, strings.Join(hud.BuiltinLayoutNames(), ", "))
+			return 2
+		}
+		cfg.Layout = id
+		if id != hud.LayoutCustom {
+			cfg.CustomRows = nil
+			cfg.SegmentStyle = hud.SegInherit
+			cfg.Alignment = hud.AlignInherit
+			cfg.Density = hud.DensityInherit
+			cfg.Divider = hud.DividerInherit
+			cfg.MeterFormat = hud.MeterInherit
+		}
+	}
+	if *singleLine {
+		cfg.SingleLine = true
+	}
 	now := time.Now().UTC()
 
 	if *all {
 		for _, w := range []int{142, 96, 52} {
 			fmt.Fprintf(stdout, "[%d cols · %s]\n", w, *state)
-			fmt.Fprintln(stdout, hud.RenderDemo(w, *state, themeName, *singleLine, now, getenv))
+			fmt.Fprintln(stdout, hud.RenderDemoWithConfig(w, *state, cfg, now, getenv))
 			fmt.Fprintln(stdout)
 		}
 		return 0
 	}
 
 	w := resolveDemoWidth(*width, getenv)
-	fmt.Fprintln(stdout, hud.RenderDemo(w, *state, themeName, *singleLine, now, getenv))
+	fmt.Fprintln(stdout, hud.RenderDemoWithConfig(w, *state, cfg, now, getenv))
 	return 0
 }
 
@@ -336,17 +241,139 @@ func resolveDemoWidth(requested int, getenv func(string) string) int {
 	return 142
 }
 
-func cmdThemes(stdout io.Writer, getenv func(string) string) int {
-	colorEnabled := getenv("NO_COLOR") == "" && !strings.EqualFold(getenv("TERM"), "dumb")
-	active := hud.ResolveThemeName("", getenv)
-	fmt.Fprintln(stdout, "Available themes (set via AGY_STATUSLINE_THEME or agy colorScheme):")
-	for _, name := range hud.BuiltinThemeNames() {
-		mark := " "
-		if name == active {
-			mark = "*"
-		}
-		fmt.Fprintf(stdout, " %s %s\n", mark, hud.SamplePreview(name, colorEnabled))
+func isColorEnabled(getenv func(string) string) bool {
+	return getenv("NO_COLOR") == "" && !strings.EqualFold(getenv("TERM"), "dumb")
+}
+
+func cmdTheme(args []string, stdout, stderr io.Writer, getenv func(string) string) int {
+	fs := flag.NewFlagSet("theme", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	listFlag := fs.Bool("list", false, "List all built-in themes")
+	shortList := fs.Bool("l", false, "List all built-in themes")
+	if err := fs.Parse(args); err != nil {
+		return 2
 	}
+	if *listFlag || *shortList {
+		return cmdThemes(nil, stdout, stderr, getenv)
+	}
+
+	rem := fs.Args()
+	if len(rem) > 1 {
+		fmt.Fprintln(stderr, "agy-statusline theme: expected at most 1 argument (<name|auto>)")
+		return 2
+	}
+
+	colorEnabled := isColorEnabled(getenv)
+	if len(rem) == 0 {
+		active, source := hud.ResolveTheme("", getenv)
+		fmt.Fprintf(stdout, "Active theme: %s (source=%s)\n\n", active, source)
+		fmt.Fprintf(stdout, "  %s\n\n", hud.SamplePreviewWithDesc(active, colorEnabled))
+		if envTheme := strings.TrimSpace(getenv("AGY_STATUSLINE_THEME")); envTheme != "" {
+			fmt.Fprintf(stdout, "Note: AGY_STATUSLINE_THEME=%q is set in your environment.\n", envTheme)
+		}
+		fmt.Fprintln(stdout, "Switch with 'agy-statusline theme <name>', revert with 'agy-statusline theme auto', or list all with 'agy-statusline themes'.")
+		return 0
+	}
+
+	target := strings.TrimSpace(rem[0])
+	switch strings.ToLower(target) {
+	case "auto", "reset", "clear":
+		cfgPath, removed, err := hud.ClearThemePreference(getenv)
+		if err != nil {
+			fmt.Fprintf(stderr, "agy-statusline theme: %v\n", err)
+			return 1
+		}
+		active, source := hud.ResolveTheme("", getenv)
+		if removed {
+			fmt.Fprintf(stdout, "✓ Cleared saved theme override (%s)\n", cfgPath)
+		} else {
+			fmt.Fprintln(stdout, "No saved theme override to clear (already following auto resolution).")
+		}
+		fmt.Fprintf(stdout, "  active theme : %s (source=%s)\n\n", active, source)
+		fmt.Fprintf(stdout, "  %s\n", hud.SamplePreviewWithDesc(active, colorEnabled))
+		return 0
+	}
+
+	canonical, ok := hud.IsValidThemeName(target)
+	if !ok {
+		fmt.Fprintf(stderr, "agy-statusline theme: unknown theme %q\n\nAvailable themes:\n  %s\n",
+			target, strings.Join(hud.BuiltinThemeNames(), ", "))
+		return 2
+	}
+	cfgPath, _, err := hud.SaveThemePreference(canonical, getenv)
+	if err != nil {
+		fmt.Fprintf(stderr, "agy-statusline theme: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "✓ Theme set to %q (saved in %s)\n", canonical, cfgPath)
+	if envTheme := strings.TrimSpace(getenv("AGY_STATUSLINE_THEME")); envTheme != "" {
+		fmt.Fprintf(stdout, "  note: AGY_STATUSLINE_THEME=%q is currently set in your shell and overrides saved config.\n", envTheme)
+	}
+	fmt.Fprintln(stdout)
+	previewCfg := hud.LoadUserConfig(getenv)
+	previewCfg.Theme = canonical
+	fmt.Fprintf(stdout, "  %s\n\n", hud.SamplePreviewWithDesc(canonical, colorEnabled))
+	fmt.Fprintln(stdout, hud.RenderDemoWithConfig(resolveDemoWidth(120, getenv), "idle", previewCfg, time.Now().UTC(), getenv))
+	return 0
+}
+
+func cmdThemes(args []string, stdout, stderr io.Writer, getenv func(string) string) int {
+	fs := flag.NewFlagSet("themes", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	catFlag := fs.String("category", "all", "Filter themes by category: all | dark | light | special")
+	fullFlag := fs.Bool("full", false, "Render full 2-row demo preview per theme")
+	widthFlag := fs.Int("width", 0, "Width used with --full previews (default: COLUMNS or 120)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	cat := strings.ToLower(strings.TrimSpace(*catFlag))
+	switch cat {
+	case "", "all", "dark", "light", "special":
+	default:
+		fmt.Fprintf(stderr, "agy-statusline themes: unknown category %q (expected all, dark, light, or special)\n", cat)
+		return 2
+	}
+
+	colorEnabled := isColorEnabled(getenv)
+	active, source := hud.ResolveTheme("", getenv)
+	allThemes := hud.BuiltinThemes()
+	w := resolveDemoWidth(*widthFlag, getenv)
+	if *widthFlag <= 0 && strings.TrimSpace(getenv("COLUMNS")) == "" {
+		w = 120
+	}
+	now := time.Now().UTC()
+
+	fmt.Fprintf(stdout, "Available themes (active: %s via %s):\n", active, source)
+	sections := []struct {
+		cat   hud.ThemeCategory
+		title string
+	}{
+		{hud.ThemeCategoryDark, "Dark"},
+		{hud.ThemeCategoryLight, "Light"},
+		{hud.ThemeCategorySpecial, "Accessibility & Native"},
+	}
+	for _, sec := range sections {
+		if cat != "" && cat != "all" && string(sec.cat) != cat {
+			continue
+		}
+		fmt.Fprintf(stdout, "\n%s:\n", sec.title)
+		for _, info := range allThemes {
+			if info.Category != sec.cat {
+				continue
+			}
+			mark := " "
+			if info.Name == active {
+				mark = "*"
+			}
+			if *fullFlag {
+				fmt.Fprintf(stdout, " %s %s — %s\n%s\n\n", mark, info.Name, info.Description, hud.RenderDemo(w, "idle", info.Name, false, now, getenv))
+			} else {
+				fmt.Fprintf(stdout, " %s %s\n", mark, hud.SamplePreviewWithDesc(info.Name, colorEnabled))
+			}
+		}
+	}
+	fmt.Fprintln(stdout, "\nSwitch themes with 'agy-statusline theme <name>', revert with 'agy-statusline theme auto', or set AGY_STATUSLINE_THEME.")
 	return 0
 }
 
@@ -354,16 +381,22 @@ func printHelp(w io.Writer, version string) {
 	fmt.Fprintf(w, `agy-statusline v%s — Responsive 2-row statusline HUD for Google Antigravity CLI (agy)
 
 Usage:
-  agy-statusline                  Read StatusLineData JSON from stdin (or show demo on a TTY)
+  agy-statusline                  Open TUI Studio on a TTY, or render piped JSON from stdin
+  agy-statusline ui [--no-mouse]  Launch interactive TUI Studio (alias: studio)
+  agy-statusline config [cmd]     Open TUI Studio or run config [show|path|reset]
   agy-statusline render           Explicitly read StatusLineData JSON from stdin
   agy-statusline install          Register statusLine in ~/.gemini/antigravity-cli/settings.json
   agy-statusline uninstall        Revert statusLine to empty default in settings.json
   agy-statusline doctor           Inspect installation, settings.json, git, and agy-swap integration
-  agy-statusline demo [flags]     Preview the HUD with synthetic data (--width, --state, --theme, --all)
-  agy-statusline themes           Preview all built-in color palettes
+  agy-statusline demo [flags]     Preview the HUD with synthetic data (--width, --state, --theme, --layout, --all)
+  agy-statusline layout [name]    Show or switch persistent HUD layout archetype (cockpit, powerline, pills, ...)
+  agy-statusline layouts [flags]  Preview all 8 built-in layouts (--compact, --width)
+  agy-statusline theme [name|auto] Show or switch persistent color theme (--list to browse)
+  agy-statusline themes [flags]   Preview all 21 built-in palettes (--category, --full, --width)
   agy-statusline version          Print version information
 
-Install flags:
+Studio / Install flags:
+  --no-mouse                      Disable SGR mouse tracking in TUI Studio
   --replace                       Replace agy's built-in bar (stack_with_default=false)
   --raw-command                   Write bare binary path instead of fail-open shell guard
   --settings <path>               Custom settings.json path

@@ -754,35 +754,310 @@ func TestGitFingerprintInvalidationAndSWR(t *testing.T) {
 		t.Fatalf("cold probe succeeded synchronously; expected 0 async calls, got %d", len(asyncTriggered))
 	}
 
-	// Fresh cache hit within 2s TTL and matching fingerprint -> 0 async calls.
-	g2 := loadGitStatus(data, stateDir, t0.Add(500*time.Millisecond), nil)
+	// Fresh cache hit within 8s idle-clean TTL and matching fingerprint -> 0 async calls (even past 2s).
+	g2 := loadGitStatus(data, stateDir, t0.Add(3*time.Second), nil)
 	if g2.Branch != "main" || len(asyncTriggered) != 0 {
-		t.Fatalf("expected fresh cache hit, got detail=%+v async=%d", g2, len(asyncTriggered))
+		t.Fatalf("expected fresh idle-clean cache hit at +3s, got detail=%+v async=%d", g2, len(asyncTriggered))
 	}
 
-	// Switch branch -> HEAD fingerprint changes immediately (still well within 2s TTL!).
+	// Working agent state lowers TTL to 1s -> +3s triggers SWR immediately.
+	data.AgentState = "thinking"
+	_ = loadGitStatus(data, stateDir, t0.Add(3*time.Second), nil)
+	if len(asyncTriggered) != 1 {
+		t.Fatalf("expected active-state 1s TTL to trigger SWR, got async=%d", len(asyncTriggered))
+	}
+	data.AgentState = "idle"
+
+	// Switch branch -> HEAD fingerprint changes immediately (still well within TTL!).
 	runGit("checkout", "-b", "feat/realtime")
-	g3 := loadGitStatus(data, stateDir, t0.Add(600*time.Millisecond), nil)
+	g3 := loadGitStatus(data, stateDir, t0.Add(3100*time.Millisecond), nil)
 	if g3.Branch != "feat/realtime" {
 		t.Fatalf("expected instant HEAD branch update on frame 0, got %+v", g3)
 	}
-	if len(asyncTriggered) != 1 {
-		t.Fatalf("expected 1 background SWR refresh trigger on fingerprint mismatch, got %d", len(asyncTriggered))
+	if len(asyncTriggered) != 2 {
+		t.Fatalf("expected background SWR refresh trigger on fingerprint mismatch, got %d", len(asyncTriggered))
 	}
 
 	// Execute locked refresh helper -> subsequent call is fresh with 0 new triggers.
-	if ok := RefreshGitCacheLocked(stateDir, repo, t0.Add(700*time.Millisecond)); !ok {
+	tRef := t0.Add(3200 * time.Millisecond)
+	if ok := RefreshGitCacheLocked(stateDir, repo, tRef); !ok {
 		t.Fatal("RefreshGitCacheLocked failed")
 	}
-	g4 := loadGitStatus(data, stateDir, t0.Add(800*time.Millisecond), nil)
-	if g4.Branch != "feat/realtime" || len(asyncTriggered) != 1 {
+	g4 := loadGitStatus(data, stateDir, tRef.Add(200*time.Millisecond), nil)
+	if g4.Branch != "feat/realtime" || len(asyncTriggered) != 2 {
 		t.Fatalf("expected fresh cache after RefreshGitCacheLocked, got %+v async=%d", g4, len(asyncTriggered))
 	}
 
-	// TTL expiry (>2s) returns cached immediately and queues async refresh without blocking.
-	g5 := loadGitStatus(data, stateDir, t0.Add(5*time.Second), nil)
-	if g5.Branch != "feat/realtime" || len(asyncTriggered) != 2 {
-		t.Fatalf("expected SWR trigger after TTL expiry, got %+v async=%d", g5, len(asyncTriggered))
+	// Idle-clean TTL expiry (>8s) returns cached immediately and queues async refresh without blocking.
+	g5 := loadGitStatus(data, stateDir, tRef.Add(9*time.Second), nil)
+	if g5.Branch != "feat/realtime" || len(asyncTriggered) != 3 {
+		t.Fatalf("expected SWR trigger after 8s idle-clean TTL expiry, got %+v async=%d", g5, len(asyncTriggered))
+	}
+
+	// Creating a new untracked file in repo root updates dir mtime -> instant fingerprint invalidation within TTL.
+	if ok := RefreshGitCacheLocked(stateDir, repo, tRef.Add(10*time.Second)); !ok {
+		t.Fatal("RefreshGitCacheLocked clean failed")
+	}
+	tDir := tRef.Add(10 * time.Second)
+	time.Sleep(15 * time.Millisecond)
+	_ = os.WriteFile(filepath.Join(repo, "untracked.txt"), []byte("new\n"), 0o644)
+	_ = loadGitStatus(data, stateDir, tDir.Add(200*time.Millisecond), nil)
+	if len(asyncTriggered) != 4 {
+		t.Fatalf("expected repo dir mtime invalidation on new file creation, got async=%d", len(asyncTriggered))
+	}
+
+	// Bidirectional VCS.Dirty signal: false -> true and true -> false both invalidate immediately.
+	if ok := RefreshGitCacheLocked(stateDir, repo, tDir.Add(300*time.Millisecond)); !ok {
+		t.Fatal("RefreshGitCacheLocked dirty failed")
+	}
+	tDirty := tDir.Add(300 * time.Millisecond)
+	// Cached is now Dirty=true; dirty TTL is 1.5s -> +2s triggers SWR, +500ms with VCS.Dirty=false also triggers SWR.
+	data.VCS = &VCSInfo{Type: "git", Branch: "feat/realtime", Dirty: false}
+	_ = loadGitStatus(data, stateDir, tDirty.Add(500*time.Millisecond), nil)
+	if len(asyncTriggered) != 5 {
+		t.Fatalf("expected VCS.Dirty true->false mismatch to trigger SWR, got async=%d", len(asyncTriggered))
+	}
+	data.VCS = nil
+	_ = loadGitStatus(data, stateDir, tDirty.Add(2*time.Second), nil)
+	if len(asyncTriggered) != 6 {
+		t.Fatalf("expected dirty 1.5s TTL expiry to trigger SWR, got async=%d", len(asyncTriggered))
+	}
+
+	// Detached HEAD resolves short SHA via # branch.oid without secondary git process.
+	runGit("checkout", "--detach")
+	det, ok := ProbeGitPorcelain(repo)
+	if !ok || !strings.HasPrefix(det.Branch, "@") || len(det.Branch) < 8 {
+		t.Fatalf("expected detached HEAD short SHA @xxxxxxx, got ok=%v detail=%+v", ok, det)
+	}
+}
+
+func TestAllBuiltinThemesWidthAndANSIBalance(t *testing.T) {
+	names := BuiltinThemeNames()
+	infos := BuiltinThemes()
+	if len(names) != 21 || len(infos) != 21 {
+		t.Fatalf("expected 21 built-in themes, got names=%d infos=%d", len(names), len(infos))
+	}
+
+	now := time.Date(2026, 11, 18, 15, 55, 0, 0, time.UTC)
+	env := envMap(map[string]string{"TERM": "xterm-256color"})
+	for _, name := range names {
+		for _, state := range []string{"idle", "thinking"} {
+			for _, cols := range []int{142, 96, 52} {
+				out := RenderDemo(cols, state, name, false, now, env)
+				lines := strings.Split(out, "\n")
+				for idx, ln := range lines {
+					if w := DisplayWidth(stripANSI(ln)); w > cols {
+						t.Fatalf("theme %s (%s @ %d cols) line %d overflowed: %d > %d", name, state, cols, idx+1, w, cols)
+					}
+					if strings.Count(ln, "\x1b[") != 2*strings.Count(ln, "\x1b[0m") {
+						t.Fatalf("theme %s (%s @ %d cols) line %d unbalanced ANSI: %q", name, state, cols, idx+1, ln)
+					}
+					if name == "terminal" {
+						if strings.Contains(ln, "48;2;") || strings.Contains(ln, "38;2;") {
+							t.Fatalf("terminal ANSI-16 theme emitted TrueColor sequence: %q", ln)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestAgyColorSchemeAutoMatchingAndPrecedence(t *testing.T) {
+	cases := map[string]string{
+		"terminal":                  "terminal",
+		"light":                     "github-light",
+		"dark":                      "tokyo-night",
+		"tokyo night":               "tokyo-night",
+		"solarized dark":            "solarized-dark",
+		"solarized light":           "solarized-light",
+		"colorblind-friendly dark":  "colorblind-dark",
+		"colorblind-friendly light": "colorblind-light",
+	}
+	dir := t.TempDir()
+	for scheme, want := range cases {
+		p := filepath.Join(dir, "settings.json")
+		raw, _ := json.Marshal(map[string]any{
+			"nested":      map[string]any{"colorScheme": "dracula"},
+			"colorScheme": scheme,
+		})
+		if err := os.WriteFile(p, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, src := ResolveTheme("", envMap(map[string]string{"AGY_SETTINGS_PATH": p}))
+		if got != want || src != "settings.json" {
+			t.Fatalf("colorScheme=%q: got (%q, %q), want (%q, %q)", scheme, got, src, want, "settings.json")
+		}
+	}
+
+	// Precedence: env > saved config > settings.json.
+	cfgDir := filepath.Join(dir, "cfg")
+	settingsPath := filepath.Join(dir, "settings.json")
+	_ = os.WriteFile(settingsPath, []byte(`{"colorScheme":"nord"}`), 0o600)
+	env := envMap(map[string]string{
+		"AGY_SETTINGS_PATH":         settingsPath,
+		"AGY_STATUSLINE_CONFIG_DIR": cfgDir,
+	})
+	if _, _, err := SaveThemePreference("rose-pine-dawn", env); err != nil {
+		t.Fatal(err)
+	}
+	if got, src := ResolveTheme("", env); got != "rose-pine-dawn" || src != "config" {
+		t.Fatalf("expected saved config override, got (%q, %q)", got, src)
+	}
+	envWithOverride := envMap(map[string]string{
+		"AGY_SETTINGS_PATH":         settingsPath,
+		"AGY_STATUSLINE_CONFIG_DIR": cfgDir,
+		"AGY_STATUSLINE_THEME":      "cyberpunk",
+	})
+	if got, src := ResolveTheme("", envWithOverride); got != "cyberpunk" || src != "env" {
+		t.Fatalf("expected env override, got (%q, %q)", got, src)
+	}
+}
+
+func TestCompiledSwapCacheHitInvalidationAndCorruptFallback(t *testing.T) {
+	now := time.Date(2026, 11, 18, 15, 55, 0, 0, time.UTC)
+	swapDir := writeMockAgySwap(t, now)
+	stateDir := t.TempDir()
+	env := envMap(map[string]string{
+		"AGY_SWAP_DIR":             swapDir,
+		"AGY_STATUSLINE_STATE_DIR": stateDir,
+	})
+	data := &StatusLineData{Email: "alex@example.com"}
+
+	first := LoadAgySwapInfo(data, "gemini", nil, now, env)
+	if first.Alias != "Studio Ultra" || first.ReadyReserves != 3 || len(first.Fleet) != 4 {
+		t.Fatalf("unexpected initial LoadAgySwapInfo: %+v", first)
+	}
+
+	cachePath := filepath.Join(stateDir, "swap-cache.bin")
+	binBytes, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatalf("expected swap-cache.bin to be created: %v", err)
+	}
+	if strings.Contains(string(binBytes), "vault:1") {
+		t.Fatalf("swap-cache.bin must never persist raw secret_ref strings")
+	}
+
+	// Second call hits binary cache cleanly.
+	second := LoadAgySwapInfo(data, "gemini", nil, now, env)
+	if second.Alias != first.Alias || second.ReadyReserves != first.ReadyReserves || len(second.Fleet) != len(first.Fleet) {
+		t.Fatalf("cache hit mismatch: got %+v want %+v", second, first)
+	}
+
+	// Corrupt cache bytes -> falls back cleanly and rewrites valid binary cache.
+	if err := os.WriteFile(cachePath, []byte("AGYS\x01\x00corrupted"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	recovered := LoadAgySwapInfo(data, "gemini", nil, now, env)
+	if recovered.Alias != "Studio Ultra" || recovered.ReadyReserves != 3 {
+		t.Fatalf("corrupt cache fallback failed: %+v", recovered)
+	}
+
+	// Mutating accounts.json (e.g. changing Dev Pro primary quota below min_remaining_pct) invalidates immediately.
+	rawAcc, _ := os.ReadFile(filepath.Join(swapDir, "accounts.json"))
+	mutated := strings.Replace(string(rawAcc), `"Dev Pro"`, `"Dev Pro Updated"`, 1)
+	time.Sleep(15 * time.Millisecond)
+	if err := os.WriteFile(filepath.Join(swapDir, "accounts.json"), []byte(mutated), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	updated := LoadAgySwapInfo(data, "gemini", nil, now, env)
+	foundUpdated := false
+	for _, fv := range updated.Fleet {
+		if fv.Alias == "Dev Pro Updated" {
+			foundUpdated = true
+			break
+		}
+	}
+	if !foundUpdated {
+		t.Fatalf("expected accounts.json mutation to invalidate swap-cache.bin, got %+v", updated.Fleet)
+	}
+}
+
+func TestStreamingTokenDeltaAccumulation(t *testing.T) {
+	t0 := time.Date(2026, 11, 19, 15, 0, 0, 0, time.UTC)
+	stateDir := t.TempDir()
+	env := envMap(map[string]string{
+		"AGY_STATUSLINE_STATE_DIR": stateDir,
+		"AGY_SWAP_DIR":             filepath.Join(stateDir, "no-swap"),
+		"NO_COLOR":                 "1",
+	})
+	makePayload := func(tokens int) *StatusLineData {
+		return &StatusLineData{
+			ConversationID: "conv-stream",
+			TerminalWidth:  142,
+			Model:          &ModelInfo{ID: "gemini-pro-orchestrator"},
+			ContextWindow: &ContextInfo{
+				ContextWindowSize: 200_000,
+				CurrentUsage:      &CurrentUsageInfo{InputTokens: tokens},
+			},
+			Quota: map[string]QuotaBucket{"gemini-5h": {RemainingFraction: f64Ptr(0.8), ResetInSeconds: i64Ptr(3600)}},
+		}
+	}
+
+	_ = Render(makePayload(10_000), t0, env)
+	sessPath := filepath.Join(stateDir, "sessions", shortHash("conv-stream")+".json")
+	st0, err := os.Stat(sessPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Small increments (+200, then +250 = +450 < 500) must NOT write to disk yet.
+	time.Sleep(15 * time.Millisecond)
+	r1 := Render(makePayload(10_200), t0.Add(1*time.Second), env)
+	st1, _ := os.Stat(sessPath)
+	if !st1.ModTime().Equal(st0.ModTime()) || strings.Contains(r1, "+") {
+		t.Fatalf("expected 0 disk writes and no delta badge below +500, got out=%q", r1)
+	}
+
+	time.Sleep(15 * time.Millisecond)
+	r2 := Render(makePayload(10_450), t0.Add(2*time.Second), env)
+	st2, _ := os.Stat(sessPath)
+	if !st2.ModTime().Equal(st0.ModTime()) || strings.Contains(r2, "+") {
+		t.Fatalf("expected 0 disk writes at +450 cumulative, got out=%q", r2)
+	}
+
+	// +300 pushes cumulative delta to +750 (>= 500) -> writes once and shows +750.
+	r3 := Render(makePayload(10_750), t0.Add(3*time.Second), env)
+	if !strings.Contains(r3, "+750") {
+		t.Fatalf("expected accumulated +750 delta badge, got %q", r3)
+	}
+
+	// Another +550 during active burst accumulates to +1300 (+1k).
+	r4 := Render(makePayload(11_300), t0.Add(4*time.Second), env)
+	if !strings.Contains(r4, "+1k") {
+		t.Fatalf("expected accumulated +1k delta badge during active burst, got %q", r4)
+	}
+
+	// Compaction drop clears delta cleanly.
+	r5 := Render(makePayload(4_000), t0.Add(5*time.Second), env)
+	if strings.Contains(r5, "+1k") || strings.Contains(r5, "+750") {
+		t.Fatalf("expected compaction reset to clear delta badge, got %q", r5)
+	}
+}
+
+func TestSubMinuteLiveCountdown(t *testing.T) {
+	now := time.Date(2026, 11, 19, 15, 0, 0, 0, time.UTC)
+	stateDir := t.TempDir()
+	env := envMap(map[string]string{
+		"AGY_STATUSLINE_STATE_DIR": stateDir,
+		"AGY_SWAP_DIR":             filepath.Join(stateDir, "no-swap"),
+		"NO_COLOR":                 "1",
+	})
+	data := &StatusLineData{
+		ConversationID: "conv-sec",
+		TerminalWidth:  120,
+		Model:          &ModelInfo{ID: "gemini-pro-orchestrator"},
+		ContextWindow:  &ContextInfo{ContextWindowSize: 200_000, UsedPercentage: f64Ptr(10)},
+		Quota: map[string]QuotaBucket{
+			"gemini-5h": {RemainingFraction: f64Ptr(0.50), ResetInSeconds: i64Ptr(42)},
+		},
+	}
+	out := Render(data, now, env)
+	if !strings.Contains(out, "↻42s") {
+		t.Fatalf("expected live sub-minute countdown ↻42s, got %q", out)
+	}
+	if strings.Contains(out, "<1m") {
+		t.Fatalf("did not expect static <1m fallback, got %q", out)
 	}
 }
 
@@ -811,6 +1086,63 @@ func BenchmarkRender(b *testing.B) {
 		},
 	}
 	env := envMap(map[string]string{"AGY_SWAP_DIR": dir, "AGY_STATUSLINE_STATE_DIR": stateDir, "TERM": "xterm-256color"})
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = Render(data, now, env)
+	}
+}
+
+func BenchmarkRenderWarmFull(b *testing.B) {
+	now := time.Date(2026, 11, 18, 15, 55, 0, 0, time.UTC)
+	swapDir := b.TempDir()
+	stateDir := b.TempDir()
+	settingsDir := b.TempDir()
+	settingsPath := filepath.Join(settingsDir, "settings.json")
+	_ = os.WriteFile(settingsPath, []byte(`{"colorScheme":"tokyo night"}`), 0o600)
+
+	_ = os.WriteFile(filepath.Join(swapDir, "config.json"), []byte(`{"schema":1,"policy":{"min_remaining_pct":10}}`), 0o600)
+	obs := now.Add(-1 * time.Minute).Format(time.RFC3339)
+	rst5 := now.Add(2 * time.Hour).Format(time.RFC3339)
+	rst7 := now.Add(5 * 24 * time.Hour).Format(time.RFC3339)
+	accounts := map[string]any{
+		"alex@example.com":   map[string]any{"email": "alex@example.com", "name": "Studio Ultra", "secret_ref": "v1"},
+		"sam@example.com":    map[string]any{"email": "sam@example.com", "name": "Dev Pro", "secret_ref": "v2", "quota_snapshot": map[string]any{"observed_at": obs, "tier": "PRO", "groups": []map[string]any{{"id": "gemini", "buckets": []map[string]any{{"id": "gemini-5h", "remaining_fraction": 1.0, "reset_at": rst5}, {"id": "gemini-weekly", "remaining_fraction": 1.0, "reset_at": rst7}}}}}},
+		"riley@example.com":  map[string]any{"email": "riley@example.com", "name": "Ship Pro", "secret_ref": "v3", "quota_snapshot": map[string]any{"observed_at": obs, "tier": "PRO", "groups": []map[string]any{{"id": "gemini", "buckets": []map[string]any{{"id": "gemini-5h", "remaining_fraction": 0.9, "reset_at": rst5}}}}}},
+		"morgan@example.com": map[string]any{"email": "morgan@example.com", "name": "Build Pro", "secret_ref": "v4", "quota_snapshot": map[string]any{"observed_at": obs, "tier": "PRO", "groups": []map[string]any{{"id": "gemini", "buckets": []map[string]any{{"id": "gemini-5h", "remaining_fraction": 0.8, "reset_at": rst5}}}}}},
+		"jordan@example.com": map[string]any{"email": "jordan@example.com", "name": "Lab Ultra", "secret_ref": "v5", "quota_snapshot": map[string]any{"observed_at": obs, "tier": "ULTRA", "groups": []map[string]any{{"id": "gemini", "buckets": []map[string]any{{"id": "gemini-5h", "remaining_fraction": 0.05, "reset_at": rst5}}}}}},
+	}
+	accRaw, _ := json.Marshal(accounts)
+	_ = os.WriteFile(filepath.Join(swapDir, "accounts.json"), accRaw, 0o600)
+
+	data := &StatusLineData{
+		ConversationID:    "bench-full",
+		ConversationTitle: "Full Cockpit",
+		Email:             "alex@example.com",
+		TerminalWidth:     142,
+		AgentState:        "thinking",
+		Model:             &ModelInfo{ID: "gemini-pro-orchestrator", DisplayName: "Orchestrator (Carbon)"},
+		VCS:               &VCSInfo{Type: "git", Branch: "main", Dirty: false},
+		ContextWindow: &ContextInfo{
+			ContextWindowSize: 1_000_000,
+			UsedPercentage:    f64Ptr(28),
+			CurrentUsage:      &CurrentUsageInfo{InputTokens: 40_000, CacheReadInputTokens: 214_000},
+		},
+		Quota: map[string]QuotaBucket{
+			"gemini-5h":     {RemainingFraction: f64Ptr(0.09), ResetInSeconds: i64Ptr(7440)},
+			"gemini-weekly": {RemainingFraction: f64Ptr(0.47), ResetInSeconds: i64Ptr(558000)},
+			"3p-5h":         {RemainingFraction: f64Ptr(1.0)},
+		},
+		Cost: &CostInfo{TotalUSD: 0.42},
+	}
+	env := envMap(map[string]string{
+		"AGY_SWAP_DIR":             swapDir,
+		"AGY_STATUSLINE_STATE_DIR": stateDir,
+		"AGY_SETTINGS_PATH":        settingsPath,
+		"TERM":                     "xterm-256color",
+	})
+	// Warm up swap-cache.bin, fleet.json, and sessions/ cache once.
+	_ = Render(data, now, env)
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {

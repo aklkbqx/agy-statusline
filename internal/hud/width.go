@@ -1,7 +1,6 @@
 package hud
 
 import (
-	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -10,47 +9,146 @@ import (
 	"unicode/utf8"
 )
 
+const (
+	spaces16  = "                "
+	spaces64  = spaces16 + spaces16 + spaces16 + spaces16
+	spaces256 = spaces64 + spaces64 + spaces64 + spaces64
+)
+
+var (
+	pctStrings = [101]string{
+		"0%", "1%", "2%", "3%", "4%", "5%", "6%", "7%", "8%", "9%",
+		"10%", "11%", "12%", "13%", "14%", "15%", "16%", "17%", "18%", "19%",
+		"20%", "21%", "22%", "23%", "24%", "25%", "26%", "27%", "28%", "29%",
+		"30%", "31%", "32%", "33%", "34%", "35%", "36%", "37%", "38%", "39%",
+		"40%", "41%", "42%", "43%", "44%", "45%", "46%", "47%", "48%", "49%",
+		"50%", "51%", "52%", "53%", "54%", "55%", "56%", "57%", "58%", "59%",
+		"60%", "61%", "62%", "63%", "64%", "65%", "66%", "67%", "68%", "69%",
+		"70%", "71%", "72%", "73%", "74%", "75%", "76%", "77%", "78%", "79%",
+		"80%", "81%", "82%", "83%", "84%", "85%", "86%", "87%", "88%", "89%",
+		"90%", "91%", "92%", "93%", "94%", "95%", "96%", "97%", "98%", "99%",
+		"100%",
+	}
+	spacePctStrings = [101]string{
+		" 0%", " 1%", " 2%", " 3%", " 4%", " 5%", " 6%", " 7%", " 8%", " 9%",
+		" 10%", " 11%", " 12%", " 13%", " 14%", " 15%", " 16%", " 17%", " 18%", " 19%",
+		" 20%", " 21%", " 22%", " 23%", " 24%", " 25%", " 26%", " 27%", " 28%", " 29%",
+		" 30%", " 31%", " 32%", " 33%", " 34%", " 35%", " 36%", " 37%", " 38%", " 39%",
+		" 40%", " 41%", " 42%", " 43%", " 44%", " 45%", " 46%", " 47%", " 48%", " 49%",
+		" 50%", " 51%", " 52%", " 53%", " 54%", " 55%", " 56%", " 57%", " 58%", " 59%",
+		" 60%", " 61%", " 62%", " 63%", " 64%", " 65%", " 66%", " 67%", " 68%", " 69%",
+		" 70%", " 71%", " 72%", " 73%", " 74%", " 75%", " 76%", " 77%", " 78%", " 79%",
+		" 80%", " 81%", " 82%", " 83%", " 84%", " 85%", " 86%", " 87%", " 88%", " 89%",
+		" 90%", " 91%", " 92%", " 93%", " 94%", " 95%", " 96%", " 97%", " 98%", " 99%",
+		" 100%",
+	}
+)
+
+func spaces(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if n <= len(spaces256) {
+		return spaces256[:n]
+	}
+	return strings.Repeat(" ", n)
+}
+
+func pctString(pct float64) string {
+	idx := int(math.Round(clamp(pct, 0, 100)))
+	if idx < 0 {
+		idx = 0
+	} else if idx > 100 {
+		idx = 100
+	}
+	return pctStrings[idx]
+}
+
+func spacePctString(pct float64) string {
+	idx := int(math.Round(clamp(pct, 0, 100)))
+	if idx < 0 {
+		idx = 0
+	} else if idx > 100 {
+		idx = 100
+	}
+	return spacePctStrings[idx]
+}
+
+func formatPrefixInt(prefix string, n int) string {
+	return prefix + strconv.Itoa(n)
+}
+
 func isTruthy(v string) bool {
 	s := strings.ToLower(strings.TrimSpace(v))
 	return s == "1" || s == "true" || s == "yes"
 }
 
 func formatTokens(n int) string {
+	var buf [24]byte
 	if n >= 1_000_000 {
+		prec := 1
 		if n%1_000_000 == 0 || n >= 10_000_000 {
-			return fmt.Sprintf("%.0fM", float64(n)/1_000_000.0)
+			prec = 0
 		}
-		return fmt.Sprintf("%.1fM", float64(n)/1_000_000.0)
+		b := strconv.AppendFloat(buf[:0], float64(n)/1_000_000.0, 'f', prec, 64)
+		b = append(b, 'M')
+		return string(b)
 	}
 	if n >= 1_000 {
-		return fmt.Sprintf("%dk", int(math.Round(float64(n)/1_000.0)))
+		k := int64(math.Round(float64(n) / 1_000.0))
+		b := strconv.AppendInt(buf[:0], k, 10)
+		b = append(b, 'k')
+		return string(b)
 	}
 	return strconv.Itoa(n)
 }
 
 func formatMoney(usd float64) string {
+	var buf [24]byte
+	buf[0] = '$'
+	prec := 2
 	if usd >= 100 {
-		return fmt.Sprintf("$%.0f", usd)
+		prec = 0
 	}
-	return fmt.Sprintf("$%.2f", usd)
+	b := strconv.AppendFloat(buf[:1], usd, 'f', prec, 64)
+	return string(b)
 }
 
 func formatCompactSpan(seconds int64) string {
+	if seconds <= 0 {
+		return "0s"
+	}
+	var buf [24]byte
 	if seconds < 60 {
-		return "<1m"
+		b := strconv.AppendInt(buf[:0], seconds, 10)
+		b = append(b, 's')
+		return string(b)
 	}
 	m := int64(math.Round(float64(seconds) / 60.0))
 	if m < 60 {
-		return fmt.Sprintf("%dm", m)
+		b := strconv.AppendInt(buf[:0], m, 10)
+		b = append(b, 'm')
+		return string(b)
 	}
 	if m < 1440 {
 		h := m / 60
 		rm := m % 60
-		return fmt.Sprintf("%dh%02dm", h, rm)
+		b := strconv.AppendInt(buf[:0], h, 10)
+		b = append(b, 'h')
+		if rm < 10 {
+			b = append(b, '0')
+		}
+		b = strconv.AppendInt(b, rm, 10)
+		b = append(b, 'm')
+		return string(b)
 	}
 	d := m / 1440
 	rh := (m % 1440) / 60
-	return fmt.Sprintf("%dd%dh", d, rh)
+	b := strconv.AppendInt(buf[:0], d, 10)
+	b = append(b, 'd')
+	b = strconv.AppendInt(b, rh, 10)
+	b = append(b, 'h')
+	return string(b)
 }
 
 func parseTimestamp(raw string) (time.Time, bool) {
@@ -67,7 +165,28 @@ func parseTimestamp(raw string) (time.Time, bool) {
 }
 
 func runeWidth(r rune) int {
-	if r == 0 || unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) || unicode.Is(unicode.Cf, r) {
+	if r == 0 {
+		return 0
+	}
+	if r < 0x80 {
+		return 1
+	}
+	if r >= 0x0E00 && r <= 0x0E7F {
+		if r == 0x0E31 || (r >= 0x0E34 && r <= 0x0E3A) || (r >= 0x0E47 && r <= 0x0E4E) {
+			return 0
+		}
+		return 1
+	}
+	if r >= 0x2010 && r <= 0x2BFF {
+		if r == 0x2329 || r == 0x232A {
+			return 2
+		}
+		if (r >= 0x202A && r <= 0x202E) || (r >= 0x2060 && r <= 0x206F) || (r >= 0x20D0 && r <= 0x20FF) {
+			return 0
+		}
+		return 1
+	}
+	if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) || unicode.Is(unicode.Cf, r) {
 		return 0
 	}
 	if isWideRune(r) {
@@ -101,6 +220,20 @@ func isWideRune(r rune) bool {
 
 // DisplayWidth measures terminal column width ignoring zero-width combining marks.
 func DisplayWidth(s string) int {
+	w := 0
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b >= 0x80 {
+			return w + displayWidthSlow(s[i:])
+		}
+		if b != 0 {
+			w++
+		}
+	}
+	return w
+}
+
+func displayWidthSlow(s string) int {
 	w := 0
 	for _, r := range s {
 		w += runeWidth(r)
@@ -155,9 +288,44 @@ func shortAlias(name string, maxCols int) string {
 	return clip(name, maxCols)
 }
 
+// DisplayWidthANSI measures terminal column width ignoring ANSI CSI escape sequences.
+func DisplayWidthANSI(styled string) int {
+	w := 0
+	inEsc := false
+	for i := 0; i < len(styled); {
+		b := styled[i]
+		if inEsc {
+			if b >= 0x40 && b <= 0x7e {
+				inEsc = false
+			}
+			i++
+			continue
+		}
+		if b == 0x1b && i+1 < len(styled) && styled[i+1] == '[' {
+			inEsc = true
+			i += 2
+			continue
+		}
+		if b < 0x80 {
+			if b != 0 {
+				w++
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(styled[i:])
+		w += runeWidth(r)
+		i += size
+	}
+	return w
+}
+
 func hardTruncateANSI(styled string, maxCols int, hasColor bool) string {
 	if maxCols <= 0 {
 		return ""
+	}
+	if DisplayWidthANSI(styled) <= maxCols {
+		return styled
 	}
 	if maxCols == 1 {
 		if hasColor {
@@ -168,28 +336,29 @@ func hardTruncateANSI(styled string, maxCols int, hasColor bool) string {
 	limit := maxCols - 1
 	var b strings.Builder
 	w := 0
-	inEsc := false
 	truncated := false
-	for _, r := range styled {
-		if inEsc {
-			b.WriteRune(r)
-			if r == 'm' {
-				inEsc = false
+	for i := 0; i < len(styled); {
+		if styled[i] == 0x1b && i+1 < len(styled) && styled[i+1] == '[' {
+			end := i + 2
+			for end < len(styled) && (styled[end] < 0x40 || styled[end] > 0x7e) {
+				end++
 			}
+			if end < len(styled) {
+				end++
+			}
+			b.WriteString(styled[i:end])
+			i = end
 			continue
 		}
-		if r == '\x1b' {
-			inEsc = true
-			b.WriteRune(r)
-			continue
-		}
+		r, size := utf8.DecodeRuneInString(styled[i:])
 		rw := runeWidth(r)
 		if rw > 0 && w+rw > limit {
 			truncated = true
 			break
 		}
-		b.WriteRune(r)
+		b.WriteString(styled[i : i+size])
 		w += rw
+		i += size
 	}
 	if truncated {
 		b.WriteRune('…')
