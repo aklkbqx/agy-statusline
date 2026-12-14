@@ -1,3 +1,12 @@
+> [!IMPORTANT]
+> **Merged into [`agy-swap`](https://github.com/aklkbqx/agy-swap) (v3.1.0+)** — This standalone repository is now archived.
+>
+> The statusline HUD, interactive TUI Studio, and Click-to-Switch engine now live directly inside **`agy-swap`** (`agy-swap statusline` / `agy-swap statusline ui`, with an automatic `agy-statusline` compatibility symlink).
+>
+> - **Install / upgrade**: `brew install aklkbqx/agy-swap/agy-swap` (see the [agy-swap install guide](https://agy-swap.aklkbqx.com/install.html))
+> - **Statusline docs & guide**: [docs/statusline.md](https://github.com/aklkbqx/agy-swap/blob/main/docs/statusline.md) · [Statusline automation guide](https://agy-swap.aklkbqx.com/guides/statusline-automation/)
+> - Existing `~/.config/agy-statusline/config.json` preferences continue to work automatically with `agy-swap statusline`.
+
 <div align="center">
 
 # agy-statusline
